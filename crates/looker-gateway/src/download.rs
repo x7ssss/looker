@@ -82,16 +82,130 @@ pub fn get_available_disk_space(_path: &Path) -> Option<u64> {
     None
 }
 
-pub fn check_available_disk_space(target_path: &Path, needed_bytes: u64) -> Result<(), String> {
-    if let Some(free_space) = get_available_disk_space(target_path) {
-        if needed_bytes > free_space {
-            let needed_gb = needed_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-            let free_gb = free_space as f64 / (1024.0 * 1024.0 * 1024.0);
+fn normalize_drive_key(path: &Path) -> Option<String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    for comp in abs.components() {
+        if let std::path::Component::Prefix(prefix) = comp {
+            return match prefix.kind() {
+                std::path::Prefix::Disk(d) | std::path::Prefix::VerbatimDisk(d) => {
+                    Some(format!("disk:{}", (d as char).to_ascii_uppercase()))
+                }
+                _ => Some(prefix.as_os_str().to_string_lossy().to_ascii_lowercase()),
+            };
+        }
+    }
+    None
+}
+
+fn paths_on_same_drive(a: &Path, b: &Path) -> bool {
+    match (normalize_drive_key(a), normalize_drive_key(b)) {
+        (Some(ka), Some(kb)) => ka == kb,
+        _ => true,
+    }
+}
+
+fn compute_remaining_disk_space_with_probe<F>(
+    target_root: &Path,
+    files: &[(&Path, u64)],
+    temp_chunk_dir: Option<&str>,
+    mut file_len_probe: F,
+) -> (u64, u64)
+where
+    F: FnMut(&Path) -> Option<u64>,
+{
+    let temp_dir_same_drive = temp_chunk_dir
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .filter(|d| paths_on_same_drive(target_root, d));
+
+    let mut total_bytes: u64 = 0;
+    let mut remaining_bytes: u64 = 0;
+
+    for &(file_path, file_size) in files {
+        total_bytes = total_bytes.saturating_add(file_size);
+
+        let final_len = file_len_probe(file_path).unwrap_or(0);
+
+        let mut side_part_os = file_path.as_os_str().to_os_string();
+        side_part_os.push(".part");
+        let side_part_len = file_len_probe(Path::new(&side_part_os)).unwrap_or(0);
+
+        let temp_part_len = temp_dir_same_drive
+            .as_ref()
+            .and_then(|tdir| {
+                file_path.file_name().map(|name| {
+                    let mut p = name.to_os_string();
+                    p.push(".part");
+                    tdir.join(p)
+                })
+            })
+            .and_then(|p| file_len_probe(&p))
+            .unwrap_or(0);
+
+        let allocated = final_len.max(side_part_len).max(temp_part_len).min(file_size);
+        remaining_bytes = remaining_bytes.saturating_add(file_size.saturating_sub(allocated));
+    }
+
+    (remaining_bytes, total_bytes)
+}
+
+/// Computes `(remaining_bytes_needed, total_selected_bytes)` on the target drive,
+/// subtracting any already-allocated final or `.part` files (clamped to each file's size).
+pub fn compute_remaining_disk_space_needed(
+    target_root: &Path,
+    files: &[(&Path, u64)],
+    temp_chunk_dir: Option<&str>,
+) -> (u64, u64) {
+    compute_remaining_disk_space_with_probe(target_root, files, temp_chunk_dir, |p| {
+        std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| m.len())
+    })
+}
+
+pub fn check_disk_space_against_free(
+    remaining_bytes: u64,
+    total_bytes: u64,
+    free_space: u64,
+) -> Result<(), String> {
+    if remaining_bytes > free_space {
+        let gb = 1024.0 * 1024.0 * 1024.0;
+        let remaining_gb = remaining_bytes as f64 / gb;
+        let free_gb = free_space as f64 / gb;
+        if remaining_bytes < total_bytes {
+            let total_gb = total_bytes as f64 / gb;
             return Err(format!(
-                "Insufficient disk space: Selected files require {:.2} GB, but only {:.2} GB free on target drive.",
-                needed_gb, free_gb
+                "Insufficient disk space: Selected files require {:.2} GB more ({:.2} GB total), but only {:.2} GB free on target drive.",
+                remaining_gb, total_gb, free_gb
             ));
         }
+        return Err(format!(
+            "Insufficient disk space: Selected files require {:.2} GB, but only {:.2} GB free on target drive.",
+            remaining_gb, free_gb
+        ));
+    }
+    Ok(())
+}
+
+pub fn check_available_disk_space(target_path: &Path, needed_bytes: u64) -> Result<(), String> {
+    if let Some(free_space) = get_available_disk_space(target_path) {
+        check_disk_space_against_free(needed_bytes, needed_bytes, free_space)?;
+    }
+    Ok(())
+}
+
+pub fn check_available_disk_space_for_files(
+    target_root: &Path,
+    files: &[(&Path, u64)],
+    temp_chunk_dir: Option<&str>,
+) -> Result<(), String> {
+    let (remaining_bytes, total_bytes) =
+        compute_remaining_disk_space_needed(target_root, files, temp_chunk_dir);
+    if let Some(free_space) = get_available_disk_space(target_root) {
+        check_disk_space_against_free(remaining_bytes, total_bytes, free_space)?;
     }
     Ok(())
 }
@@ -1931,13 +2045,14 @@ async fn run_download_task(
         .await
         .map_err(|e| format!("Failed to create output directory {}: {}", base_out.display(), e))?;
 
-    let (workers_per_file, max_concurrent_files, upstream_proxy, watchdog_secs) = {
+    let (workers_per_file, max_concurrent_files, upstream_proxy, watchdog_secs, temp_chunk_dir) = {
         let s = settings.read().await;
         (
             s.slots_per_file.clamp(1, 24),
             s.max_parallel_downloads.clamp(1, 10),
             s.upstream_proxy.clone(),
             s.stall_watchdog_seconds,
+            s.temp_chunk_dir.clone(),
         )
     };
 
@@ -2009,8 +2124,16 @@ async fn run_download_task(
         let total_bytes: u64 = files.iter().map(|f| f.size).sum();
         let total_files = files.len();
 
-        // INVARIANT: Disk Space Pre-Check
-        check_available_disk_space(&folder_dest, total_bytes)?;
+        // INVARIANT: Resume-aware Disk Space Pre-Check
+        let file_space_targets: Vec<(PathBuf, u64)> = files
+            .iter()
+            .map(|f| (folder_dest.join(&f.relative_path), f.size))
+            .collect();
+        let file_space_refs: Vec<(&Path, u64)> = file_space_targets
+            .iter()
+            .map(|(p, sz)| (p.as_path(), *sz))
+            .collect();
+        check_available_disk_space_for_files(&folder_dest, &file_space_refs, temp_chunk_dir.as_deref())?;
 
         {
             let mut info = task_info.write().await;
@@ -2082,8 +2205,12 @@ async fn run_download_task(
             resolve_unique_path(&base_out, &meta.name, false, Some(&meta.handle), Some(meta.size))
         };
 
-        // INVARIANT: Disk Space Pre-Check
-        check_available_disk_space(&target_path, meta.size)?;
+        // INVARIANT: Resume-aware Disk Space Pre-Check
+        check_available_disk_space_for_files(
+            &target_path,
+            &[(target_path.as_path(), meta.size)],
+            temp_chunk_dir.as_deref(),
+        )?;
 
         {
             let mut info = task_info.write().await;
@@ -4109,6 +4236,76 @@ mod tests {
 
         // Immediately clean up background worker
         assert!(mgr.delete_task("task-1").await);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_resume_aware_disk_space_check() {
+        const GB: u64 = 1024 * 1024 * 1024;
+        let folder_root = PathBuf::from(if cfg!(windows) { r"C:\downloads\folder" } else { "/downloads/folder" });
+        let f1 = folder_root.join("part1.bin"); // 10 GB total, 10 GB already complete
+        let f2 = folder_root.join("sub").join("part2.bin"); // 6 GB total, 3 GB in .part
+        let f3 = folder_root.join("part3.bin"); // 4 GB total, 0 GB on disk
+
+        let f2_part = PathBuf::from(format!("{}.part", f2.display()));
+        let files = vec![
+            (f1.as_path(), 10 * GB),
+            (f2.as_path(), 6 * GB),
+            (f3.as_path(), 4 * GB),
+        ];
+
+        // 20 GB total, 13 GB already allocated on disk -> 7 GB remaining needed
+        let (remaining, total) = compute_remaining_disk_space_with_probe(
+            &folder_root,
+            &files,
+            None,
+            |p| {
+                if p == f1.as_path() {
+                    Some(10 * GB)
+                } else if p == f2_part.as_path() {
+                    Some(3 * GB)
+                } else {
+                    None
+                }
+            },
+        );
+        assert_eq!(total, 20 * GB);
+        assert_eq!(remaining, 7 * GB);
+
+        // Resuming with 17 GB free succeeds (7 GB remaining <= 17 GB free)
+        assert!(check_disk_space_against_free(remaining, total, 17 * GB).is_ok());
+
+        // Resuming with only 5 GB free fails (7 GB remaining > 5 GB free)
+        let err = check_disk_space_against_free(remaining, total, 5 * GB).unwrap_err();
+        assert!(
+            err.contains("7.00 GB more (20.00 GB total), but only 5.00 GB free"),
+            "unexpected error message: {}",
+            err
+        );
+
+        // Also verify real filesystem probing with final file, .part file, and temp_chunk_dir
+        let mut temp_dir = std::env::temp_dir();
+        temp_dir.push(format!("looker_disk_space_resume_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let staging_dir = temp_dir.join("staging");
+        std::fs::create_dir_all(&staging_dir).unwrap();
+
+        let disk_f1 = temp_dir.join("done.bin");
+        let disk_f2 = temp_dir.join("staged.bin");
+        let disk_f2_staging = staging_dir.join("staged.bin.part");
+        std::fs::write(&disk_f1, vec![0u8; 4096]).unwrap();
+        // Oversized staging file should be clamped to file.size (2048)
+        std::fs::write(&disk_f2_staging, vec![0u8; 3000]).unwrap();
+
+        let staging_str = staging_dir.to_string_lossy().to_string();
+        let (disk_rem, disk_tot) = compute_remaining_disk_space_needed(
+            &temp_dir,
+            &[(disk_f1.as_path(), 4096), (disk_f2.as_path(), 2048)],
+            Some(&staging_str),
+        );
+        assert_eq!(disk_tot, 6144);
+        assert_eq!(disk_rem, 0);
+
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

@@ -120,13 +120,6 @@ fn order_candidates(list: &mut [Arc<ProxyItem>], order: &str) {
         list.shuffle(&mut rng);
     } else {
         sort_by_composite_score(list);
-        // Light top-6 jitter among highest-scoring nodes to spread chunk load without pulling in slow proxies
-        let top_window = list.len().min(6);
-        if top_window > 1 {
-            use rand::seq::SliceRandom;
-            let mut rng = rand::thread_rng();
-            list[..top_window].shuffle(&mut rng);
-        }
     }
 }
 
