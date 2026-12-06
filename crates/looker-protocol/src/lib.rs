@@ -7,7 +7,7 @@ pub mod target;
 
 pub use error::ProtocolError;
 pub use http_connect::handshake_http_connect;
-pub use probe::{ProbeResult, ProxyProto};
+pub use probe::{normalize_proxy_url, ProbeResult, ProxyProto};
 pub use socks4::handshake_socks4;
 pub use socks5::handshake_socks5;
 pub use target::TargetAddr;
@@ -103,5 +103,36 @@ mod tests {
         let client_res = handshake_http_connect(&mut client, "mega.nz:443").await;
         assert!(client_res.is_ok());
         server_task.await.unwrap();
+    }
+
+    #[test]
+    fn test_normalize_proxy_url_remote_dns() {
+        assert_eq!(
+            normalize_proxy_url("socks5://1.2.3.4:1080"),
+            "socks5h://1.2.3.4:1080"
+        );
+        assert_eq!(
+            normalize_proxy_url("SOCKS5://user:pass@1.2.3.4:1080"),
+            "socks5h://user:pass@1.2.3.4:1080"
+        );
+        assert_eq!(
+            normalize_proxy_url("socks5h://1.2.3.4:1080"),
+            "socks5h://1.2.3.4:1080"
+        );
+        assert_eq!(
+            normalize_proxy_url("socks4://1.2.3.4:1080"),
+            "socks4a://1.2.3.4:1080"
+        );
+        assert_eq!(
+            normalize_proxy_url("socks4a://1.2.3.4:1080"),
+            "socks4a://1.2.3.4:1080"
+        );
+        assert_eq!(
+            normalize_proxy_url("http://127.0.0.1:8080"),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(ProxyProto::Socks5.remote_dns_scheme(), "socks5h");
+        assert_eq!(ProxyProto::Socks4.remote_dns_scheme(), "socks4a");
+        assert_eq!(ProxyProto::HttpConnect.remote_dns_scheme(), "http");
     }
 }

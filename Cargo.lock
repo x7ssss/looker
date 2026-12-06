@@ -2386,7 +2386,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "looker-app"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "looker-gateway",
  "looker-geo",
@@ -2406,7 +2406,7 @@ dependencies = [
 
 [[package]]
 name = "looker-down"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "clap",
  "indicatif",
@@ -2414,6 +2414,7 @@ dependencies = [
  "looker-geo",
  "looker-mega",
  "looker-pool",
+ "looker-protocol",
  "looker-scraper",
  "mimalloc",
  "reqwest 0.12.28",
@@ -2428,7 +2429,7 @@ dependencies = [
 
 [[package]]
 name = "looker-gateway"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "bytes",
  "dirs 6.0.0",
@@ -2452,7 +2453,7 @@ dependencies = [
 
 [[package]]
 name = "looker-geo"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "maxminddb",
  "memmap2",
@@ -2462,12 +2463,13 @@ dependencies = [
 
 [[package]]
 name = "looker-mega"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "aes",
  "base64 0.22.1",
  "cipher",
  "ctr",
+ "looker-protocol",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -2478,7 +2480,7 @@ dependencies = [
 
 [[package]]
 name = "looker-pool"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "looker-geo",
  "looker-protocol",
@@ -2493,7 +2495,7 @@ dependencies = [
 
 [[package]]
 name = "looker-protocol"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "bytes",
  "serde",
@@ -2503,7 +2505,7 @@ dependencies = [
 
 [[package]]
 name = "looker-proxy"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "clap",
  "looker-gateway",
@@ -2523,7 +2525,7 @@ dependencies = [
 
 [[package]]
 name = "looker-scraper"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "ipnet",
  "looker-geo",

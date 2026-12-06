@@ -132,7 +132,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .connect_timeout(Duration::from_secs(8))
         .read_timeout(Duration::from_secs(15))
         .timeout(CHUNK_TIMEOUT);
-    if let Ok(proxy) = Proxy::all(&args.gateway) {
+    let normalized_gateway = looker_protocol::normalize_proxy_url(&args.gateway);
+    if let Ok(proxy) = Proxy::all(&normalized_gateway) {
         proxy_builder = proxy_builder.proxy(proxy);
     }
     let proxy_http = Arc::new(proxy_builder.build()?);

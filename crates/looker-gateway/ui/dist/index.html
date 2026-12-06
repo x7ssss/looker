@@ -122,7 +122,7 @@
           />
           <div class="flex items-baseline gap-2">
             <span class="text-sm font-bold tracking-tight text-primary">LOOKER</span>
-            <span class="text-xs mono text-secondary">v0.1.6</span>
+            <span class="text-xs mono text-secondary">v0.1.7</span>
           </div>
         </div>
 
@@ -430,12 +430,25 @@
           <span>Auto-scroll</span>
         </label>
 
-        <button type="button" onclick="saveDebugLog()" class="px-2.5 py-1 rounded-[6px] bg-canvas hover:bg-panel border border-stroke text-xs text-secondary hover:text-primary transition-colors mono">Save .log</button>
+        <button type="button" id="save-debug-log-btn" onclick="saveDebugLog()" class="px-2.5 py-1 rounded-[6px] bg-canvas hover:bg-panel border border-stroke text-xs text-secondary hover:text-primary transition-colors mono">Save .log</button>
         <button type="button" onclick="toggleDevTools()" class="px-2.5 py-1 rounded-[6px] bg-canvas hover:bg-panel border border-stroke text-xs text-secondary hover:text-primary transition-colors mono">DevTools</button>
         <button type="button" onclick="copyDebugLogs()" class="px-2.5 py-1 rounded-[6px] bg-canvas hover:bg-panel border border-stroke text-xs text-secondary hover:text-primary transition-colors mono">Copy</button>
         <button type="button" onclick="clearDebugLogs()" class="px-2.5 py-1 rounded-[6px] bg-canvas hover:bg-panel border border-stroke text-xs text-danger transition-colors mono">Clear</button>
         <button type="button" onclick="toggleDebugConsole(false)" title="Close logs" class="p-1 rounded-[6px] text-secondary hover:text-primary hover:bg-panel transition-colors">
           <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <div id="debug-save-banner" class="hidden flex items-center justify-between gap-3 px-4 sm:px-6 py-1.5 bg-panel border-b border-stroke text-xs shrink-0">
+      <div class="flex items-center gap-2 min-w-0">
+        <span class="inline-block w-2 h-2 rounded-full bg-emerald-400 shrink-0"></span>
+        <span id="debug-save-banner-text" class="text-primary mono truncate"></span>
+      </div>
+      <div class="flex items-center gap-2 shrink-0">
+        <button type="button" onclick="openSavedDebugLogFolder()" class="px-2 py-0.5 rounded-[5px] bg-canvas hover:bg-surface border border-stroke text-xs text-accent hover:text-primary transition-colors mono">Open Folder</button>
+        <button type="button" onclick="hideDebugSaveBanner()" title="Dismiss" class="p-0.5 rounded text-secondary hover:text-primary transition-colors">
+          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
         </button>
       </div>
     </div>
@@ -1030,22 +1043,79 @@
       navigator.clipboard.writeText(text);
     }
 
-    async function saveDebugLog() {
+    let saveDebugLogBusy = false;
+    let saveDebugLogCooldownTimer = null;
+    let debugSaveBannerTimer = null;
+    let lastSavedDebugLogPath = null;
+
+    function hideDebugSaveBanner() {
+      const banner = document.getElementById('debug-save-banner');
+      if (banner) banner.classList.add('hidden');
+      if (debugSaveBannerTimer) {
+        clearTimeout(debugSaveBannerTimer);
+        debugSaveBannerTimer = null;
+      }
+    }
+
+    async function openSavedDebugLogFolder() {
+      if (!lastSavedDebugLogPath) return;
       try {
-        const res = await fetch('/api/debug/logs?limit=2000');
-        if (!res.ok) return;
-        const logs = await res.json();
-        const text = logs.map(l => `[${l.timestamp}] [${l.level}] [${l.target}] ${l.message}`).join('\n');
-        const blob = new Blob([text], { type: 'text/plain' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `looker-debug-${new Date().toISOString().replace(/[:.]/g, '-')}.log`;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
+        await fetch('/api/system/open-path', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: lastSavedDebugLogPath }),
+        });
+      } catch (e) {}
+    }
+
+    async function saveDebugLog() {
+      if (saveDebugLogBusy) return;
+      saveDebugLogBusy = true;
+      const btn = document.getElementById('save-debug-log-btn');
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Saving...';
+      }
+      try {
+        const filename = `looker-debug-${new Date().toISOString().replace(/[:.]/g, '-')}.log`;
+        const res = await fetch('/api/debug/save', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ filename }),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        if (!data.success) throw new Error(data.error || 'Unknown error');
+
+        lastSavedDebugLogPath = data.path;
+        const banner = document.getElementById('debug-save-banner');
+        const bannerText = document.getElementById('debug-save-banner-text');
+        if (banner && bannerText) {
+          bannerText.textContent = `Saved to ${data.display_path || data.filename}`;
+          banner.classList.remove('hidden');
+          if (debugSaveBannerTimer) clearTimeout(debugSaveBannerTimer);
+          debugSaveBannerTimer = setTimeout(hideDebugSaveBanner, 8000);
+        }
+
+        if (btn) {
+          btn.textContent = 'Saved';
+          btn.classList.add('text-emerald-400', 'border-emerald-500/40');
+        }
+        if (saveDebugLogCooldownTimer) clearTimeout(saveDebugLogCooldownTimer);
+        saveDebugLogCooldownTimer = setTimeout(() => {
+          saveDebugLogBusy = false;
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = 'Save .log';
+            btn.classList.remove('text-emerald-400', 'border-emerald-500/40');
+          }
+        }, 1500);
       } catch (e) {
+        saveDebugLogBusy = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = 'Save .log';
+        }
         alert('Failed to save debug log: ' + e.message);
       }
     }

@@ -108,7 +108,8 @@ impl MegaClient {
             .expect("Failed to build direct HTTPS client");
 
         let gateway_http = proxy_url.and_then(|proxy| {
-            if let Ok(p) = Proxy::all(proxy) {
+            let normalized = looker_protocol::normalize_proxy_url(proxy);
+            if let Ok(p) = Proxy::all(&normalized) {
                 Client::builder()
                     .use_rustls_tls()
                     .connect_timeout(Duration::from_secs(8))

@@ -35,3 +35,4 @@ looker-gateway = { workspace = true }
 looker-pool = { workspace = true }
 looker-scraper = { workspace = true }
 looker-geo = { workspace = true }
+looker-protocol = { workspace = true }

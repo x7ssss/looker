@@ -65,6 +65,12 @@ impl CheckedProxy {
     pub fn to_url(&self) -> String {
         format!("{}://{}", self.proto, self.addr)
     }
+
+    /// Returns a proxy URL suitable for `reqwest::Proxy`, using `socks5h://` / `socks4a://`
+    /// so hostnames are resolved by the proxy rather than locally.
+    pub fn to_remote_dns_url(&self) -> String {
+        format!("{}://{}", self.proto.remote_dns_scheme(), self.addr)
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -316,6 +322,12 @@ impl ProxyItem {
 
     pub fn to_url(&self) -> String {
         format!("{}://{}", self.proto, self.addr)
+    }
+
+    /// Returns a proxy URL suitable for `reqwest::Proxy`, using `socks5h://` / `socks4a://`
+    /// so hostnames are resolved by the proxy rather than locally.
+    pub fn to_remote_dns_url(&self) -> String {
+        format!("{}://{}", self.proto.remote_dns_scheme(), self.addr)
     }
 
     pub fn success_rate(&self) -> f64 {

@@ -14,6 +14,32 @@ use looker_protocol::{
     handshake_http_connect, handshake_socks4, handshake_socks5, ProxyProto, TargetAddr,
 };
 
+fn reveal_path_in_file_manager(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        if path.is_file() {
+            let arg = format!("/select,{}", path.display());
+            if std::process::Command::new("explorer").arg(&arg).spawn().is_ok() {
+                return Ok(());
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if path.is_file() {
+            if std::process::Command::new("open").arg("-R").arg(path).spawn().is_ok() {
+                return Ok(());
+            }
+        }
+    }
+    let dir = if path.is_file() {
+        path.parent().unwrap_or(path)
+    } else {
+        path
+    };
+    opener::open(dir).map_err(|e| format!("Cannot open folder: {}", e))
+}
+
 #[derive(rust_embed::RustEmbed)]
 #[folder = "ui/dist"]
 struct Asset;
@@ -907,6 +933,104 @@ async fn handle_client(
     if method.eq_ignore_ascii_case("POST") && req_path == "/api/debug/clear" {
         crate::logging::global_log_buffer().clear();
         let json = serde_json::json!({ "status": "cleared" }).to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            json.len(),
+            json
+        );
+        client_stream.write_all(resp.as_bytes()).await?;
+        client_stream.flush().await?;
+        return Ok(());
+    }
+
+    // Route 5k-2: Save Debug Logs to Downloads/looker-debug-<ts>.log (POST /api/debug/save)
+    if method.eq_ignore_ascii_case("POST") && req_path == "/api/debug/save" {
+        let requested_name = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("filename").and_then(|s| s.as_str()).map(|s| s.to_string()))
+            .and_then(|raw| {
+                let clean: String = raw
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+                    .collect();
+                if clean.starts_with("looker-debug-") && clean.ends_with(".log") && !clean.contains("..") {
+                    Some(clean)
+                } else {
+                    None
+                }
+            });
+
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let filename = requested_name.unwrap_or_else(|| format!("looker-debug-{}.log", secs));
+
+        let (base_dir, in_downloads) = if let Some(dl) = dirs::download_dir() {
+            (dl, true)
+        } else if let Some(home) = dirs::home_dir() {
+            (home, false)
+        } else {
+            (std::path::PathBuf::from("."), false)
+        };
+
+        let full_path = base_dir.join(&filename);
+        let logs = crate::logging::global_log_buffer().get_recent(2000);
+        let mut content = String::new();
+        for l in &logs {
+            use std::fmt::Write;
+            let _ = writeln!(content, "[{}] [{}] [{}] {}", l.timestamp, l.level, l.target, l.message);
+        }
+
+        let json = match tokio::fs::write(&full_path, content.as_bytes()).await {
+            Ok(()) => {
+                let display_path = if in_downloads {
+                    format!("Downloads/{}", filename)
+                } else {
+                    full_path.display().to_string()
+                };
+                serde_json::json!({
+                    "success": true,
+                    "path": full_path.display().to_string(),
+                    "display_path": display_path,
+                    "filename": filename,
+                })
+                .to_string()
+            }
+            Err(e) => serde_json::json!({
+                "success": false,
+                "error": format!("Failed to write log file: {}", e),
+            })
+            .to_string(),
+        };
+
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            json.len(),
+            json
+        );
+        client_stream.write_all(resp.as_bytes()).await?;
+        client_stream.flush().await?;
+        return Ok(());
+    }
+
+    // Route 5k-3: Reveal a saved file or directory in the OS file manager (POST /api/system/open-path)
+    if method.eq_ignore_ascii_case("POST") && req_path == "/api/system/open-path" {
+        let target_path = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("path").and_then(|s| s.as_str()).map(|s| s.to_string()));
+
+        let json = match target_path {
+            Some(p) if std::path::Path::new(&p).exists() => {
+                let res = reveal_path_in_file_manager(std::path::Path::new(&p));
+                match res {
+                    Ok(()) => serde_json::json!({ "success": true }).to_string(),
+                    Err(e) => serde_json::json!({ "success": false, "error": e }).to_string(),
+                }
+            }
+            _ => serde_json::json!({ "success": false, "error": "Target path does not exist" }).to_string(),
+        };
+
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             json.len(),

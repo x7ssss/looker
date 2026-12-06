@@ -25,6 +25,7 @@ const TAIL_SPECULATIVE_DELAY: Duration = Duration::from_secs(2);
 const SLOW_STREAM_GRACE: Duration = Duration::from_secs(10);
 const SLOW_STREAM_MIN_BPS: f64 = 50.0 * 1024.0;
 const MAX_CHUNK_RETRIES: usize = 8;
+const MAX_PROXY_CHUNK_RETRIES: usize = 30;
 
 // ============================================================
 // DISK SPACE CHECKING (Cross-Platform / Windows FFI)
@@ -382,6 +383,7 @@ pub struct ChunkScheduler {
     chunks: Vec<ChunkInfo>,
     statuses: Vec<ChunkStatus>,
     retry_attempts: Vec<usize>,
+    proxy_retry_attempts: Vec<usize>,
     completed_count: usize,
     total_size: u64,
 }
@@ -391,6 +393,7 @@ impl ChunkScheduler {
         let total = chunks.len();
         let mut statuses = vec![ChunkStatus::Pending; total];
         let retry_attempts = vec![0; total];
+        let proxy_retry_attempts = vec![0; total];
         let mut completed_count = 0;
 
         for &idx in already_completed {
@@ -404,6 +407,7 @@ impl ChunkScheduler {
             chunks,
             statuses,
             retry_attempts,
+            proxy_retry_attempts,
             completed_count,
             total_size: file_size,
         }
@@ -544,19 +548,40 @@ impl ChunkScheduler {
 
     /// Marks a chunk for retry by a specific worker, preserving other in-flight workers.
     pub fn mark_worker_retry(&mut self, index: usize, worker_id: Option<usize>, max_retries: usize) -> Result<usize, ()> {
+        self.mark_worker_retry_internal(index, worker_id, max_retries, false)
+    }
+
+    /// Marks a chunk for retry due to a proxy transport/slow-stream failure, using a separate
+    /// proxy rotation budget so dead public proxies don't burn genuine MEGA/file retries.
+    pub fn mark_worker_proxy_retry(&mut self, index: usize, worker_id: Option<usize>, max_proxy_retries: usize) -> Result<usize, ()> {
+        self.mark_worker_retry_internal(index, worker_id, max_proxy_retries, true)
+    }
+
+    fn mark_worker_retry_internal(
+        &mut self,
+        index: usize,
+        worker_id: Option<usize>,
+        max_retries: usize,
+        is_proxy_transport: bool,
+    ) -> Result<usize, ()> {
         if index < self.statuses.len() {
             if self.statuses[index] == ChunkStatus::Completed {
                 return Ok(0);
             }
+            let counter = if is_proxy_transport {
+                &mut self.proxy_retry_attempts[index]
+            } else {
+                &mut self.retry_attempts[index]
+            };
             if let ChunkStatus::InFlight { active_workers, .. } = &mut self.statuses[index] {
                 if let Some(w) = worker_id {
                     active_workers.remove(&w);
                     if !active_workers.is_empty() {
-                        return Ok(self.retry_attempts[index]);
+                        return Ok(*counter);
                     }
                 }
-                let next_attempt = self.retry_attempts[index] + 1;
-                self.retry_attempts[index] = next_attempt;
+                let next_attempt = *counter + 1;
+                *counter = next_attempt;
                 if next_attempt < max_retries {
                     self.statuses[index] = ChunkStatus::Pending;
                     Ok(next_attempt)
@@ -2001,10 +2026,63 @@ impl DownloadManager {
     }
 }
 
+/// Tracks active worker leases per proxy address across all concurrent files/tasks
+/// so workers spread evenly across healthy proxies instead of dogpiling `candidates[0]`.
+fn proxy_in_flight_map() -> &'static parking_lot::Mutex<HashMap<std::net::SocketAddr, usize>> {
+    static IN_FLIGHT: std::sync::OnceLock<parking_lot::Mutex<HashMap<std::net::SocketAddr, usize>>> =
+        std::sync::OnceLock::new();
+    IN_FLIGHT.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+struct ProxyLeaseGuard {
+    addr: std::net::SocketAddr,
+}
+
+impl Drop for ProxyLeaseGuard {
+    fn drop(&mut self) {
+        let mut map = proxy_in_flight_map().lock();
+        if let Some(count) = map.get_mut(&self.addr) {
+            if *count <= 1 {
+                map.remove(&self.addr);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+fn select_spread_proxy_candidate(
+    candidates: &[Arc<looker_pool::ProxyItem>],
+    spread_seed: usize,
+) -> Option<(Arc<looker_pool::ProxyItem>, ProxyLeaseGuard)> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut map = proxy_in_flight_map().lock();
+    let min_load = candidates
+        .iter()
+        .map(|c| map.get(&c.addr).copied().unwrap_or(0))
+        .min()
+        .unwrap_or(0);
+    let least_loaded: Vec<&Arc<looker_pool::ProxyItem>> = candidates
+        .iter()
+        .filter(|c| map.get(&c.addr).copied().unwrap_or(0) == min_load)
+        .collect();
+    let chosen = least_loaded[spread_seed % least_loaded.len()];
+    *map.entry(chosen.addr).or_insert(0) += 1;
+    Some((Arc::clone(chosen), ProxyLeaseGuard { addr: chosen.addr }))
+}
+
+/// Builds a `reqwest::Proxy` after normalizing `socks5://` -> `socks5h://` and
+/// `socks4://` -> `socks4a://` so hostnames are resolved remotely by the proxy.
+fn build_reqwest_proxy(url: &str) -> Result<Proxy, reqwest::Error> {
+    Proxy::all(looker_protocol::normalize_proxy_url(url))
+}
+
 async fn build_http_client(gateway_addr: &str, watchdog_seconds: u64) -> Client {
     let gw_url = format!("http://{}", gateway_addr);
     let read_timeout = Duration::from_secs(watchdog_seconds.max(15));
-    if let Ok(proxy) = Proxy::all(&gw_url) {
+    if let Ok(proxy) = build_reqwest_proxy(&gw_url) {
         if let Ok(client) = Client::builder()
             .connect_timeout(Duration::from_secs(8))
             .read_timeout(read_timeout)
@@ -2063,7 +2141,7 @@ async fn run_download_task(
             .read_timeout(read_timeout)
             .timeout(CHUNK_TIMEOUT);
         if let Some(ref up) = upstream_proxy {
-            if let Ok(proxy) = Proxy::all(up) {
+            if let Ok(proxy) = build_reqwest_proxy(up) {
                 builder = builder.proxy(proxy);
             }
         }
@@ -2875,6 +2953,10 @@ async fn download_single_file_inner(
             });
         }
 
+        let file_seed = file_handle
+            .bytes()
+            .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+
         for worker_id in 0..concurrency {
             let scheduler = Arc::clone(&scheduler);
             let chunk_notify = Arc::clone(&chunk_notify);
@@ -2899,7 +2981,8 @@ async fn download_single_file_inner(
             let cancel = file_cancel.clone();
 
             handles.push(tokio::spawn(async move {
-                let mut cached_client: Option<(Arc<Client>, Option<Arc<ProxyItem>>, String)> = None;
+                let mut cached_client: Option<(Arc<Client>, Option<Arc<ProxyItem>>, String, Option<Arc<ProxyLeaseGuard>>)> = None;
+                let mut proxy_rotations: usize = 0;
 
                 'worker_loop: loop {
                     if cancel.is_cancelled() {
@@ -2982,19 +3065,21 @@ async fn download_single_file_inner(
                         || using_proxies.load(Ordering::Relaxed);
 
                     // Acquire or reuse proxy client
-                    let (active_http, proxy_candidate, proxy_addr) = if !is_proxy_mode {
+                    let (active_http, proxy_candidate, proxy_addr, _proxy_lease) = if !is_proxy_mode {
                         cached_client = None;
-                        (Arc::clone(&direct_http), None, "direct-host".to_string())
+                        (Arc::clone(&direct_http), None, "direct-host".to_string(), None)
                     } else if !s.reset_proxy_per_chunk && cached_client.is_some() {
-                        let (cli, cand, addr) = cached_client.as_ref().unwrap();
-                        (Arc::clone(cli), cand.as_ref().map(Arc::clone), addr.clone())
+                        let (cli, cand, addr, lease) = cached_client.as_ref().unwrap();
+                        (Arc::clone(cli), cand.as_ref().map(Arc::clone), addr.clone(), lease.clone())
                     } else {
                         let available = pool.proxy_available_notified();
                         tokio::pin!(available);
                         available.as_mut().enable();
                         pool.set_prioritize_custom(s.prioritize_custom_proxies);
                         let candidates = pool.get_mega_healthy_candidates_ordered(20, &s.proxy_selection_order);
-                        if let Some(candidate) = candidates.first() {
+                        let spread_seed = file_seed.wrapping_add(worker_id).wrapping_add(proxy_rotations);
+                        if let Some((candidate, lease)) = select_spread_proxy_candidate(&candidates, spread_seed) {
+                            proxy_rotations = proxy_rotations.wrapping_add(1);
                             let cand_addr = candidate.addr.to_string();
                             let read_timeout = Duration::from_secs(s.stall_watchdog_seconds.max(15));
                             let client = Client::builder()
@@ -3002,15 +3087,21 @@ async fn download_single_file_inner(
                                 .read_timeout(read_timeout)
                                 .timeout(CHUNK_TIMEOUT)
                                 .proxy(
-                                    Proxy::all(candidate.to_url())
+                                    build_reqwest_proxy(&candidate.to_remote_dns_url())
                                         .unwrap_or_else(|_| Proxy::all("http://127.0.0.1:8080").unwrap()),
                                 )
                                 .build()
                                 .unwrap_or_else(|_| (*gw_http).clone());
                             let arc_cli = Arc::new(client);
-                            let arc_cand = Some(Arc::clone(candidate));
-                            cached_client = Some((Arc::clone(&arc_cli), arc_cand.clone(), cand_addr.clone()));
-                            (arc_cli, arc_cand, cand_addr)
+                            let arc_cand = Some(candidate);
+                            let arc_lease = Some(Arc::new(lease));
+                            cached_client = Some((
+                                Arc::clone(&arc_cli),
+                                arc_cand.clone(),
+                                cand_addr.clone(),
+                                arc_lease.clone(),
+                            ));
+                            (arc_cli, arc_cand, cand_addr, arc_lease)
                         } else {
                             cached_client = None;
                             pool.request_scrape_if_low(10);
@@ -3063,7 +3154,7 @@ async fn download_single_file_inner(
                             Ok(Ok(r)) if r.status() == StatusCode::from_u16(509).unwrap_or(StatusCode::TOO_MANY_REQUESTS) => {
                                 return Err(MegaError::OverQuota);
                             }
-                            Ok(Err(e)) if e.is_timeout() || e.is_connect() => {
+                            Ok(Err(e)) => {
                                 return Err(MegaError::Http(e));
                             }
                             Err(_) => {
@@ -3332,8 +3423,33 @@ async fn download_single_file_inner(
                         }
                         Ok(Err(e)) => {
                             cached_client = None;
+                            let err_msg = e.to_string();
+                            let is_proxy_transport_err = proxy_candidate.is_some()
+                                && (matches!(&e, MegaError::Http(_))
+                                    || matches!(
+                                        &e,
+                                        MegaError::Io(io_err)
+                                            if matches!(
+                                                io_err.kind(),
+                                                std::io::ErrorKind::TimedOut
+                                                    | std::io::ErrorKind::UnexpectedEof
+                                                    | std::io::ErrorKind::ConnectionReset
+                                                    | std::io::ErrorKind::ConnectionAborted
+                                                    | std::io::ErrorKind::BrokenPipe
+                                            )
+                                    )
+                                    || err_msg.contains("Slow stream aborted:")
+                                    || err_msg.contains("Stall watchdog:")
+                                    || err_msg.contains("TTFB watchdog:")
+                                    || err_msg.contains("10054")
+                                    || err_msg.contains("SOCKS error")
+                                    || err_msg.contains("IPV6 is not supported"));
+
                             if let Some(candidate) = proxy_candidate {
-                                let err_msg = e.to_string();
+                                let is_proxy_connect_err = matches!(&e, MegaError::Http(he) if he.is_connect())
+                                    || err_msg.contains("SOCKS error")
+                                    || err_msg.contains("IPV6 is not supported")
+                                    || err_msg.contains("10054");
                                 if err_msg.contains("Slow stream aborted:") {
                                     pool.bench_slow_proxy(
                                         candidate.addr,
@@ -3345,6 +3461,9 @@ async fn download_single_file_inner(
                                         candidate.addr,
                                         Duration::from_secs(s.proxy_ban_seconds.max(60)),
                                     );
+                                    if is_proxy_connect_err && !candidate.is_custom {
+                                        pool.remove_item(candidate.addr, candidate.proto);
+                                    }
                                 }
                             }
                             if scheduler.lock().is_completed(chunk.index) {
@@ -3356,9 +3475,27 @@ async fn download_single_file_inner(
                                 "Chunk stall/error on file '{}', chunk #{}, offset {}: dropping proxy stream {} ({})",
                                 file_name_str, chunk.index, chunk.offset, proxy_addr, e
                             );
-                            tokio::time::sleep(Duration::from_millis(250 * (attempt + 1) as u64)).await;
+                            tokio::time::sleep(Duration::from_millis(250 * ((attempt + 1).min(6)) as u64)).await;
 
-                            let retry_result = { scheduler.lock().mark_worker_retry(chunk.index, Some(worker_id), MAX_CHUNK_RETRIES) };
+                            let (retry_result, limit_used) = if is_proxy_transport_err {
+                                (
+                                    scheduler.lock().mark_worker_proxy_retry(
+                                        chunk.index,
+                                        Some(worker_id),
+                                        MAX_PROXY_CHUNK_RETRIES,
+                                    ),
+                                    MAX_PROXY_CHUNK_RETRIES,
+                                )
+                            } else {
+                                (
+                                    scheduler.lock().mark_worker_retry(
+                                        chunk.index,
+                                        Some(worker_id),
+                                        MAX_CHUNK_RETRIES,
+                                    ),
+                                    MAX_CHUNK_RETRIES,
+                                )
+                            };
                             match retry_result {
                                 Ok(_) => {
                                     chunk_notify.notify_waiters();
@@ -3366,13 +3503,14 @@ async fn download_single_file_inner(
                                 Err(()) => {
                                     let _ = result_tx.send(ChunkResult::Failed {
                                         index: chunk.index,
-                                        error: format!("Chunk {} failed after {} retries: {}", chunk.index, MAX_CHUNK_RETRIES, e),
+                                        error: format!("Chunk {} failed after {} retries: {}", chunk.index, limit_used, e),
                                     }).await;
                                 }
                             }
                         }
                         Err(_) => {
                             cached_client = None;
+                            let had_proxy = proxy_candidate.is_some();
                             if let Some(candidate) = proxy_candidate {
                                 pool.record_failure_at_all_levels(candidate.addr, Duration::from_secs(s.proxy_ban_seconds.max(60)));
                             }
@@ -3386,7 +3524,11 @@ async fn download_single_file_inner(
                                 file_name_str, chunk.index, chunk.offset, proxy_addr
                             );
 
-                            let retry_result = { scheduler.lock().mark_worker_retry(chunk.index, Some(worker_id), MAX_CHUNK_RETRIES) };
+                            let retry_result = if had_proxy {
+                                scheduler.lock().mark_worker_proxy_retry(chunk.index, Some(worker_id), MAX_PROXY_CHUNK_RETRIES)
+                            } else {
+                                scheduler.lock().mark_worker_retry(chunk.index, Some(worker_id), MAX_CHUNK_RETRIES)
+                            };
                             match retry_result {
                                 Ok(_) => {
                                     chunk_notify.notify_waiters();
@@ -4307,5 +4449,110 @@ mod tests {
         assert_eq!(disk_rem, 0);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_socks5_proxy_url_normalized_to_socks5h_for_reqwest() {
+        let addr: std::net::SocketAddr = "198.51.100.42:1080".parse().unwrap();
+        let item = looker_pool::ProxyItem::new(
+            addr,
+            looker_protocol::ProxyProto::Socks5,
+            Duration::from_millis(10),
+            looker_pool::AnonymityLevel::Elite,
+            None,
+            None,
+        );
+        assert_eq!(item.to_remote_dns_url(), "socks5h://198.51.100.42:1080");
+
+        let s4_item = looker_pool::ProxyItem::new(
+            addr,
+            looker_protocol::ProxyProto::Socks4,
+            Duration::from_millis(10),
+            looker_pool::AnonymityLevel::Elite,
+            None,
+            None,
+        );
+        assert_eq!(s4_item.to_remote_dns_url(), "socks4a://198.51.100.42:1080");
+
+        // Explicit socks5:// and socks4:// strings must normalize to socks5h:// and socks4a://
+        // and build valid reqwest::Proxy instances.
+        let normalized_s5 = looker_protocol::normalize_proxy_url("socks5://198.51.100.42:1080");
+        assert_eq!(normalized_s5, "socks5h://198.51.100.42:1080");
+        let proxy_s5 = build_reqwest_proxy("socks5://198.51.100.42:1080").unwrap();
+        let dbg_s5 = format!("{:?}", proxy_s5);
+        assert!(
+            dbg_s5.contains("socks5h") || dbg_s5.contains("RemoteDns"),
+            "expected remote-DNS SOCKS5 proxy debug output, got: {}",
+            dbg_s5
+        );
+
+        let proxy_s4 = build_reqwest_proxy("socks4://198.51.100.42:1080").unwrap();
+        let dbg_s4 = format!("{:?}", proxy_s4);
+        assert!(
+            dbg_s4.contains("socks4a") || dbg_s4.contains("RemoteDns"),
+            "expected remote-DNS SOCKS4a proxy debug output, got: {}",
+            dbg_s4
+        );
+    }
+
+    #[test]
+    fn test_proxy_spread_and_separate_proxy_retry_budget() {
+        let c1 = Arc::new(looker_pool::ProxyItem::new(
+            "198.51.100.1:1080".parse().unwrap(),
+            looker_protocol::ProxyProto::Socks5,
+            Duration::from_millis(20),
+            looker_pool::AnonymityLevel::Elite,
+            None,
+            None,
+        ));
+        let c2 = Arc::new(looker_pool::ProxyItem::new(
+            "198.51.100.2:1080".parse().unwrap(),
+            looker_protocol::ProxyProto::Socks5,
+            Duration::from_millis(25),
+            looker_pool::AnonymityLevel::Elite,
+            None,
+            None,
+        ));
+        let c3 = Arc::new(looker_pool::ProxyItem::new(
+            "198.51.100.3:1080".parse().unwrap(),
+            looker_protocol::ProxyProto::Socks5,
+            Duration::from_millis(30),
+            looker_pool::AnonymityLevel::Elite,
+            None,
+            None,
+        ));
+        let candidates = vec![c1, c2, c3];
+
+        // 3 concurrent workers with identical seed should still spread across all 3 distinct proxies
+        let (p_a, g_a) = select_spread_proxy_candidate(&candidates, 0).unwrap();
+        let (p_b, g_b) = select_spread_proxy_candidate(&candidates, 0).unwrap();
+        let (p_c, g_c) = select_spread_proxy_candidate(&candidates, 0).unwrap();
+        let distinct: HashSet<std::net::SocketAddr> = [p_a.addr, p_b.addr, p_c.addr].into_iter().collect();
+        assert_eq!(distinct.len(), 3, "workers must spread across distinct proxies");
+        drop((g_a, g_b, g_c));
+
+        // Proxy transport retries must not burn genuine MEGA/file retry budget
+        let chunks = vec![ChunkInfo {
+            index: 0,
+            offset: 0,
+            size: 1024,
+        }];
+        let mut sched = ChunkScheduler::new(chunks, 1024, &HashSet::new());
+        for i in 0..12 {
+            assert!(sched.acquire_next_chunk(0).is_some(), "attempt {}", i);
+            assert!(
+                sched
+                    .mark_worker_proxy_retry(0, Some(0), MAX_PROXY_CHUNK_RETRIES)
+                    .is_ok(),
+                "proxy retry {} should succeed within MAX_PROXY_CHUNK_RETRIES",
+                i
+            );
+        }
+        assert!(sched.acquire_next_chunk(0).is_some());
+        assert_eq!(
+            sched.mark_worker_retry(0, Some(0), MAX_CHUNK_RETRIES),
+            Ok(1),
+            "genuine retry count should still start at 1"
+        );
     }
 }

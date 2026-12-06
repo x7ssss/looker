@@ -67,16 +67,23 @@ pub struct ProxyApiItem {
     pub is_custom: bool,
 }
 
-/// Parses a single proxy specification line (`socks5://ip:port`, `socks4://ip:port`,
-/// `http://ip:port`, `https://ip:port`, or bare `ip:port` defaulting to SOCKS5).
+/// Parses a single proxy specification line (`socks5://ip:port`, `socks5h://ip:port`,
+/// `socks4://ip:port`, `socks4a://ip:port`, `http://ip:port`, `https://ip:port`,
+/// or bare `ip:port` defaulting to SOCKS5).
 pub fn parse_proxy_line(line: &str) -> Option<(SocketAddr, ProxyProto)> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return None;
     }
-    let (proto, addr_str) = if let Some(rest) = trimmed.strip_prefix("socks5://") {
+    let (proto, addr_str) = if let Some(rest) = trimmed
+        .strip_prefix("socks5h://")
+        .or_else(|| trimmed.strip_prefix("socks5://"))
+    {
         (ProxyProto::Socks5, rest)
-    } else if let Some(rest) = trimmed.strip_prefix("socks4://") {
+    } else if let Some(rest) = trimmed
+        .strip_prefix("socks4a://")
+        .or_else(|| trimmed.strip_prefix("socks4://"))
+    {
         (ProxyProto::Socks4, rest)
     } else if let Some(rest) = trimmed.strip_prefix("http://") {
         (ProxyProto::HttpConnect, rest)
