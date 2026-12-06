@@ -118,8 +118,10 @@ fn spawn_background_proxy_engine(pool: Arc<ProxyPool>, cancel: CancellationToken
             if cancel.is_cancelled() {
                 break;
             }
+            pool.set_scraping(true);
             if let Ok(candidates) = scraper.collect_all().await {
                 if cancel.is_cancelled() {
+                    pool.set_scraping(false);
                     break;
                 }
                 if !candidates.is_empty() {
@@ -129,8 +131,10 @@ fn spawn_background_proxy_engine(pool: Arc<ProxyPool>, cancel: CancellationToken
                     scraper.record_survivors(&verified);
                 }
             }
+            pool.set_scraping(false);
             tokio::select! {
                 _ = cancel.cancelled() => break,
+                _ = pool.scrape_notified() => {}
                 _ = tokio::time::sleep(Duration::from_secs(600)) => {}
             }
         }

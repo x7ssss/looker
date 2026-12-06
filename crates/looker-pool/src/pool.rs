@@ -4,8 +4,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rand::Rng;
+use tokio::sync::Notify;
 
 use crate::error::PoolError;
 use crate::item::{AnonymityLevel, CheckedProxy, ProxyItem, ProxySnapshot};
@@ -116,6 +117,11 @@ pub struct ProxyPool {
     host_cooldowns: RwLock<HashMap<IpAddr, Instant>>,
     subnet_failures: RwLock<HashMap<[u8; 3], HashSet<SocketAddr>>>,
     subnet_cooldowns: RwLock<HashMap<[u8; 3], Instant>>,
+
+    // Early scrape replenishment & worker wakeup signaling:
+    scrape_notify: Arc<Notify>,
+    proxy_available_notify: Arc<Notify>,
+    last_scrape_trigger: Mutex<Option<Instant>>,
 }
 
 impl Default for ProxyPool {
@@ -139,6 +145,9 @@ impl ProxyPool {
             host_cooldowns: RwLock::new(HashMap::new()),
             subnet_failures: RwLock::new(HashMap::new()),
             subnet_cooldowns: RwLock::new(HashMap::new()),
+            scrape_notify: Arc::new(Notify::new()),
+            proxy_available_notify: Arc::new(Notify::new()),
+            last_scrape_trigger: Mutex::new(None),
         }
     }
 
@@ -195,6 +204,8 @@ impl ProxyPool {
             items.iter().filter(|i| i.is_healthy()).count(),
             Ordering::Relaxed,
         );
+        drop(items);
+        self.proxy_available_notify.notify_waiters();
     }
 
     /// Backwards-compatible simple registration.
@@ -213,6 +224,8 @@ impl ProxyPool {
             geo,
         );
         items.push(Arc::new(item));
+        drop(items);
+        self.proxy_available_notify.notify_waiters();
         true
     }
 
@@ -270,59 +283,112 @@ impl ProxyPool {
         healthy
     }
 
+    /// Returns the number of healthy proxies that are not on MEGA 509, host IP, or /24 subnet cooldown.
+    pub fn mega_healthy_count(&self) -> usize {
+        let items = self.items.read();
+        items
+            .iter()
+            .filter(|i| i.is_healthy() && !i.is_mega_cooldown() && !self.is_ip_or_subnet_cooldown(i.addr))
+            .count()
+    }
+
+    /// Returns a future that resolves when a low-proxy condition requests an early scrape.
+    pub fn scrape_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.scrape_notify.notified()
+    }
+
+    /// Returns a future that resolves when a healthy proxy is added or resurrected in the pool.
+    pub fn proxy_available_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.proxy_available_notify.notified()
+    }
+
+    /// Signals the background scraper early if non-509 healthy proxies are below `threshold`,
+    /// guarded by `!is_scraping` and a 30-second debounce window.
+    pub fn request_scrape_if_low(&self, threshold: usize) -> bool {
+        if self.is_scraping.load(Ordering::Relaxed) {
+            return false;
+        }
+        if self.mega_healthy_count() >= threshold {
+            return false;
+        }
+        {
+            let mut last_trigger = self.last_scrape_trigger.lock();
+            if let Some(prev) = *last_trigger {
+                if prev.elapsed() < Duration::from_secs(30) {
+                    return false;
+                }
+            }
+            *last_trigger = Some(Instant::now());
+        }
+        self.scrape_notify.notify_one();
+        true
+    }
+
     /// Returns healthy proxy candidates that are not on MEGA 509 cooldown, ordered by "sequential" (composite score descending) or "random".
     /// If all healthy proxies are in cooldown, falls back to regular healthy candidates to prevent hard stalls.
     pub fn get_mega_healthy_candidates_ordered(&self, max_candidates: usize, order: &str) -> Vec<Arc<ProxyItem>> {
-        let items = self.items.read();
-        let mut mega_healthy: Vec<Arc<ProxyItem>> = items
-            .iter()
-            .filter(|i| i.is_healthy() && !i.is_mega_cooldown() && !self.is_ip_or_subnet_cooldown(i.addr))
-            .map(Arc::clone)
-            .collect();
-
-        if mega_healthy.is_empty() {
-            let mut fallback: Vec<Arc<ProxyItem>> = items
+        let mut trigger_low_scrape = false;
+        let result = {
+            let items = self.items.read();
+            let mut mega_healthy: Vec<Arc<ProxyItem>> = items
                 .iter()
-                .filter(|i| i.is_healthy() && !self.is_ip_or_subnet_cooldown(i.addr))
+                .filter(|i| i.is_healthy() && !i.is_mega_cooldown() && !self.is_ip_or_subnet_cooldown(i.addr))
                 .map(Arc::clone)
                 .collect();
-            if fallback.is_empty() {
-                fallback = items.iter().filter(|i| i.is_healthy()).map(Arc::clone).collect();
+
+            if mega_healthy.len() < 10 {
+                trigger_low_scrape = true;
             }
-            if order.eq_ignore_ascii_case("random") {
-                use rand::seq::SliceRandom;
-                let mut rng = rand::thread_rng();
-                fallback.shuffle(&mut rng);
-            } else {
-                sort_by_composite_score(&mut fallback);
-                let top_window = fallback.len().min(6);
-                if top_window > 1 {
+
+            if mega_healthy.is_empty() {
+                let mut fallback: Vec<Arc<ProxyItem>> = items
+                    .iter()
+                    .filter(|i| i.is_healthy() && !self.is_ip_or_subnet_cooldown(i.addr))
+                    .map(Arc::clone)
+                    .collect();
+                if fallback.is_empty() {
+                    fallback = items.iter().filter(|i| i.is_healthy()).map(Arc::clone).collect();
+                }
+                if order.eq_ignore_ascii_case("random") {
                     use rand::seq::SliceRandom;
                     let mut rng = rand::thread_rng();
-                    fallback[..top_window].shuffle(&mut rng);
+                    fallback.shuffle(&mut rng);
+                } else {
+                    sort_by_composite_score(&mut fallback);
+                    let top_window = fallback.len().min(6);
+                    if top_window > 1 {
+                        use rand::seq::SliceRandom;
+                        let mut rng = rand::thread_rng();
+                        fallback[..top_window].shuffle(&mut rng);
+                    }
                 }
-            }
-            fallback.truncate(max_candidates);
-            return fallback;
-        }
+                fallback.truncate(max_candidates);
+                fallback
+            } else {
+                if order.eq_ignore_ascii_case("random") {
+                    use rand::seq::SliceRandom;
+                    let mut rng = rand::thread_rng();
+                    mega_healthy.shuffle(&mut rng);
+                } else {
+                    sort_by_composite_score(&mut mega_healthy);
+                    // Light top-6 jitter among highest-scoring nodes to spread chunk load without pulling in slow proxies
+                    let top_window = mega_healthy.len().min(6);
+                    if top_window > 1 {
+                        use rand::seq::SliceRandom;
+                        let mut rng = rand::thread_rng();
+                        mega_healthy[..top_window].shuffle(&mut rng);
+                    }
+                }
 
-        if order.eq_ignore_ascii_case("random") {
-            use rand::seq::SliceRandom;
-            let mut rng = rand::thread_rng();
-            mega_healthy.shuffle(&mut rng);
-        } else {
-            sort_by_composite_score(&mut mega_healthy);
-            // Light top-6 jitter among highest-scoring nodes to spread chunk load without pulling in slow proxies
-            let top_window = mega_healthy.len().min(6);
-            if top_window > 1 {
-                use rand::seq::SliceRandom;
-                let mut rng = rand::thread_rng();
-                mega_healthy[..top_window].shuffle(&mut rng);
+                mega_healthy.truncate(max_candidates);
+                mega_healthy
             }
-        }
+        };
 
-        mega_healthy.truncate(max_candidates);
-        mega_healthy
+        if trigger_low_scrape {
+            self.request_scrape_if_low(10);
+        }
+        result
     }
 
     /// Returns healthy proxy candidates that are not on MEGA 509 cooldown, sorted by latency (sequential).
@@ -424,6 +490,8 @@ impl ProxyPool {
                 sc.insert(subnet, Instant::now() + Duration::from_secs(15 * 60));
             }
         }
+
+        self.request_scrape_if_low(10);
     }
 
     /// Marks a proxy identified by address on MEGA 509 quota cooldown or connection drop.
@@ -605,8 +673,21 @@ impl ProxyPool {
         };
         if benched {
             self.working_count.store(self.healthy_count(), Ordering::Relaxed);
+            self.request_scrape_if_low(10);
         }
         benched
+    }
+
+    /// Immediately benches a proxy that stalled or crawled under the 50 KB/s threshold mid-stream.
+    pub fn bench_slow_proxy(&self, addr: SocketAddr, proto: ProxyProto, slow_cooldown: Duration) {
+        {
+            let items = self.items.read();
+            if let Some(item) = items.iter().find(|i| i.addr == addr && i.proto == proto) {
+                item.bench_slow(slow_cooldown);
+            }
+        }
+        self.working_count.store(self.healthy_count(), Ordering::Relaxed);
+        self.request_scrape_if_low(10);
     }
 
     /// Records throughput observed on a CONNECT tunnel without double-counting handshake success.
@@ -628,6 +709,7 @@ impl ProxyPool {
         };
         if benched {
             self.working_count.store(self.healthy_count(), Ordering::Relaxed);
+            self.request_scrape_if_low(10);
         }
         benched
     }
@@ -1197,5 +1279,47 @@ mod tests {
         assert_eq!(ranked[0].success_rate_pct, 100);
         // slow_crawler should be excluded from healthy/active pool during cooldown
         assert!(!ranked.iter().any(|p| p.endpoint == "8.8.4.3:1080"));
+    }
+
+    #[tokio::test]
+    async fn test_request_scrape_if_low_wakes_notify_with_debounce() {
+        let pool = ProxyPool::new();
+
+        // Populate 10 healthy proxies -> above threshold (10), should not trigger scrape
+        for i in 1..=10 {
+            let addr: SocketAddr = format!("10.10.0.{}:8080", i).parse().unwrap();
+            pool.add(addr, ProxyProto::HttpConnect, None);
+        }
+        assert_eq!(pool.mega_healthy_count(), 10);
+        assert!(!pool.request_scrape_if_low(10));
+
+        // Guarded by !is_scraping even when dropping below threshold
+        pool.set_scraping(true);
+        let cooled_addr: SocketAddr = "10.10.0.1:8080".parse().unwrap();
+        pool.mark_mega_cooldown(cooled_addr, Duration::from_secs(300));
+        assert_eq!(pool.mega_healthy_count(), 9);
+        assert!(!pool.request_scrape_if_low(10));
+        pool.set_scraping(false);
+
+        // First trigger succeeds and wakes scrape_notified()
+        assert!(pool.request_scrape_if_low(10));
+        tokio::time::timeout(Duration::from_millis(200), pool.scrape_notified())
+            .await
+            .expect("scrape_notified must wake immediately when pool drops below 10");
+
+        // Second immediate trigger is debounced by the 30s window
+        assert!(!pool.request_scrape_if_low(10));
+
+        // Once >= 30s has elapsed, automatic trigger on 509 cooldown wakes scrape_notified()
+        {
+            let mut last = pool.last_scrape_trigger.lock();
+            *last = Some(Instant::now() - Duration::from_secs(31));
+        }
+        let cooled_addr2: SocketAddr = "10.10.0.2:8080".parse().unwrap();
+        pool.mark_mega_cooldown(cooled_addr2, Duration::from_secs(300));
+        assert_eq!(pool.mega_healthy_count(), 8);
+        tokio::time::timeout(Duration::from_millis(200), pool.scrape_notified())
+            .await
+            .expect("scrape_notified must wake again after 30s debounce expires");
     }
 }

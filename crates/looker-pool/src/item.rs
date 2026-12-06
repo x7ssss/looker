@@ -224,6 +224,19 @@ impl ProxyItem {
         self.latency_ms.store(new_ms, Ordering::Relaxed);
     }
 
+    /// Benches a proxy that stalled or crawled below the throughput floor during a stream.
+    pub fn bench_slow(&self, slow_cooldown: Duration) {
+        let strikes = self.slow_strikes.fetch_add(1, Ordering::Relaxed) + 1;
+        self.mark_mega_509_cooldown(slow_cooldown);
+        // Bench slow crawlers from active selection via circuit-breaker cooldown
+        let cooldown_ms = slow_cooldown.as_millis().max(30_000) as u64;
+        let until = current_epoch_ms() + cooldown_ms;
+        self.circuit_open_until_epoch_ms.store(until, Ordering::Relaxed);
+        if strikes >= 2 {
+            self.healthy.store(false, Ordering::Release);
+        }
+    }
+
     /// Records observed payload throughput and updates moving-average throughput (B/s).
     /// Returns `true` if the transfer crawled under `SLOW_PROXY_THRESHOLD_BPS` (50 KB/s) and
     /// caused the proxy to be aggressively cooled down / benched.
@@ -242,15 +255,7 @@ impl ProxyItem {
         self.throughput_bps.store(new_bps, Ordering::Relaxed);
 
         if bytes >= MIN_THROUGHPUT_SAMPLE_BYTES && sample_bps < SLOW_PROXY_THRESHOLD_BPS {
-            let strikes = self.slow_strikes.fetch_add(1, Ordering::Relaxed) + 1;
-            self.mark_mega_509_cooldown(slow_cooldown);
-            // Bench slow crawlers from active selection via circuit-breaker cooldown
-            let cooldown_ms = slow_cooldown.as_millis().max(30_000) as u64;
-            let until = current_epoch_ms() + cooldown_ms;
-            self.circuit_open_until_epoch_ms.store(until, Ordering::Relaxed);
-            if strikes >= 2 {
-                self.healthy.store(false, Ordering::Release);
-            }
+            self.bench_slow(slow_cooldown);
             return true;
         }
 

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use looker_pool::{ProxyItem, ProxyPool};
 use reqwest::{Client, Proxy, StatusCode};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, Mutex, RwLock, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -20,6 +20,10 @@ use looker_mega::{
 use crate::settings::AppSettings;
 
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
+const TTFB_TIMEOUT: Duration = Duration::from_secs(10);
+const TAIL_SPECULATIVE_DELAY: Duration = Duration::from_secs(2);
+const SLOW_STREAM_GRACE: Duration = Duration::from_secs(10);
+const SLOW_STREAM_MIN_BPS: f64 = 50.0 * 1024.0;
 const MAX_CHUNK_RETRIES: usize = 8;
 
 // ============================================================
@@ -254,7 +258,7 @@ pub fn resolve_unique_path(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChunkStatus {
     Pending,
-    InFlight { active_workers: HashSet<usize>, attempt: usize },
+    InFlight { active_workers: HashSet<usize>, started_at: Instant },
     Completed,
     Failed,
 }
@@ -263,6 +267,7 @@ pub enum ChunkStatus {
 pub struct ChunkScheduler {
     chunks: Vec<ChunkInfo>,
     statuses: Vec<ChunkStatus>,
+    retry_attempts: Vec<usize>,
     completed_count: usize,
     total_size: u64,
 }
@@ -271,6 +276,7 @@ impl ChunkScheduler {
     pub fn new(chunks: Vec<ChunkInfo>, file_size: u64, already_completed: &HashSet<usize>) -> Self {
         let total = chunks.len();
         let mut statuses = vec![ChunkStatus::Pending; total];
+        let retry_attempts = vec![0; total];
         let mut completed_count = 0;
 
         for &idx in already_completed {
@@ -283,6 +289,7 @@ impl ChunkScheduler {
         Self {
             chunks,
             statuses,
+            retry_attempts,
             completed_count,
             total_size: file_size,
         }
@@ -295,31 +302,103 @@ impl ChunkScheduler {
             if *status == ChunkStatus::Pending {
                 let mut active = HashSet::new();
                 active.insert(worker_id);
-                *status = ChunkStatus::InFlight { active_workers: active, attempt: 0 };
-                return Some((self.chunks[idx], 0));
+                *status = ChunkStatus::InFlight {
+                    active_workers: active,
+                    started_at: Instant::now(),
+                };
+                return Some((self.chunks[idx], self.retry_attempts[idx]));
             }
         }
         None
     }
 
-    /// When fewer than max_workers chunks remain at the end of a file, allow speculative tail retries
-    /// on uncompleted in-flight chunks so one slow proxy cannot hold up file completion.
-    pub fn acquire_speculative_tail_chunk(&mut self, worker_id: usize, max_workers: usize) -> Option<(ChunkInfo, usize)> {
+    /// Returns the maximum concurrent racers allowed for a tail chunk based on remaining count.
+    fn tail_max_racers(&self, max_workers: usize) -> Option<usize> {
         let remaining = self.chunks.len().saturating_sub(self.completed_count);
-        if remaining == 0 || remaining >= max_workers {
-            return None;
+        if remaining == 0 {
+            None
+        } else if remaining <= 2 {
+            Some(3)
+        } else if remaining < max_workers {
+            Some(2)
+        } else {
+            None
         }
+    }
+
+    /// When few chunks remain at the end of a file, allow speculative tail racers after a brief
+    /// grace delay (`TAIL_SPECULATIVE_DELAY`) without burning `retry_attempts` toward `MAX_CHUNK_RETRIES`.
+    /// When `remaining <= 2`, up to 3 concurrent racers are allowed.
+    pub fn acquire_speculative_tail_chunk(&mut self, worker_id: usize, max_workers: usize) -> Option<(ChunkInfo, usize)> {
+        self.acquire_speculative_tail_chunk_after(worker_id, max_workers, TAIL_SPECULATIVE_DELAY)
+    }
+
+    pub fn acquire_speculative_tail_chunk_after(
+        &mut self,
+        worker_id: usize,
+        max_workers: usize,
+        min_age: Duration,
+    ) -> Option<(ChunkInfo, usize)> {
+        let max_racers = self.tail_max_racers(max_workers)?;
 
         for (idx, status) in self.statuses.iter_mut().enumerate() {
-            if let ChunkStatus::InFlight { active_workers, attempt } = status {
-                if !active_workers.contains(&worker_id) && active_workers.len() < 2 {
+            if let ChunkStatus::InFlight { active_workers, started_at } = status {
+                if !active_workers.contains(&worker_id)
+                    && active_workers.len() < max_racers
+                    && started_at.elapsed() >= min_age
+                {
                     active_workers.insert(worker_id);
-                    *attempt += 1;
-                    return Some((self.chunks[idx], *attempt));
+                    // Return the speculative wave number without incrementing retry_attempts.
+                    let racer_wave = active_workers.len() - 1;
+                    return Some((self.chunks[idx], racer_wave));
                 }
             }
         }
         None
+    }
+
+    /// Returns how long an idle worker should sleep before an in-flight tail chunk reaches `min_age`.
+    pub fn next_tail_wake_delay(&self, worker_id: usize, max_workers: usize, min_age: Duration) -> Option<Duration> {
+        let max_racers = self.tail_max_racers(max_workers)?;
+        let mut min_wait: Option<Duration> = None;
+
+        for status in &self.statuses {
+            if let ChunkStatus::InFlight { active_workers, started_at } = status {
+                if !active_workers.contains(&worker_id) && active_workers.len() < max_racers {
+                    let rem = min_age.saturating_sub(started_at.elapsed());
+                    if !rem.is_zero() {
+                        min_wait = Some(match min_wait {
+                            Some(cur) => cur.min(rem),
+                            None => rem,
+                        });
+                    }
+                }
+            }
+        }
+        min_wait
+    }
+
+    /// Releases a worker's in-flight claim without burning retry budget (e.g. when waiting for proxies).
+    pub fn release_worker_slot(&mut self, index: usize, worker_id: usize) {
+        if index < self.statuses.len() {
+            if let ChunkStatus::InFlight { active_workers, .. } = &mut self.statuses[index] {
+                active_workers.remove(&worker_id);
+                if active_workers.is_empty() {
+                    self.statuses[index] = ChunkStatus::Pending;
+                }
+            }
+        }
+    }
+
+    pub fn retry_attempts(&self, index: usize) -> usize {
+        self.retry_attempts.get(index).copied().unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub fn backdate_in_flight_for_test(&mut self, index: usize, age: Duration) {
+        if let Some(ChunkStatus::InFlight { started_at, .. }) = self.statuses.get_mut(index) {
+            *started_at = Instant::now() - age;
+        }
     }
 
     /// Checks if a chunk is completed.
@@ -355,14 +434,15 @@ impl ChunkScheduler {
             if self.statuses[index] == ChunkStatus::Completed {
                 return Ok(0);
             }
-            if let ChunkStatus::InFlight { active_workers, attempt } = &mut self.statuses[index] {
+            if let ChunkStatus::InFlight { active_workers, .. } = &mut self.statuses[index] {
                 if let Some(w) = worker_id {
                     active_workers.remove(&w);
                     if !active_workers.is_empty() {
-                        return Ok(*attempt);
+                        return Ok(self.retry_attempts[index]);
                     }
                 }
-                let next_attempt = *attempt + 1;
+                let next_attempt = self.retry_attempts[index] + 1;
+                self.retry_attempts[index] = next_attempt;
                 if next_attempt < max_retries {
                     self.statuses[index] = ChunkStatus::Pending;
                     Ok(next_attempt)
@@ -1937,99 +2017,51 @@ async fn run_download_task(
             info.output_path = folder_dest.to_string_lossy().to_string();
         }
 
+        let folder_specs: Vec<FolderFileSpec> = files
+            .iter()
+            .map(|file_node| {
+                let file_key = file_node
+                    .key
+                    .clone()
+                    .ok_or_else(|| format!("Missing key for {}", file_node.name))?;
+                Ok(FolderFileSpec {
+                    handle: file_node.handle.clone(),
+                    name: file_node.name.clone(),
+                    size: file_node.size,
+                    aes_key: file_key.aes_key,
+                    nonce: file_key.nonce,
+                    expected_mac: file_key.expected_mac,
+                    target_path: folder_dest.join(&file_node.relative_path),
+                    pre_resolved_url: None,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+
         let downloaded_so_far = Arc::new(AtomicU64::new(0));
         let start_time = Instant::now();
 
-        let file_semaphore = Arc::new(Semaphore::new(max_concurrent_files));
-
-        for (idx, file_node) in files.iter().enumerate() {
-            if cancel_token.is_cancelled() {
-                return Ok(());
-            }
-
-            let file_idx = idx + 1;
-            let chunks_count = ChunkIterator::new(file_node.size).count();
-
-            info!(
-                "Starting file [{}/{}]: '{}' ({} bytes, {} chunks)",
-                file_idx, total_files, file_node.name, file_node.size, chunks_count
-            );
-
-            let permit = file_semaphore.clone().acquire_owned().await.map_err(|e| e.to_string())?;
-
-            info!("Fetching storage URL for '{}'...", file_node.name);
-
-            let (download_url, _) = tokio::select! {
-                _ = cancel_token.cancelled() => {
-                    drop(permit);
-                    return Ok(());
-                }
-                r = mega.get_folder_file_url(&link.handle, &file_node.handle) => match r {
-                    Ok(res) => res,
-                    Err(e) => {
-                        error!(
-                            "Failed to fetch storage URL for file '{}' (handle: {}) after retries: {}",
-                            file_node.name, file_node.handle, e
-                        );
-                        return Err(format!(
-                            "Failed to get storage URL for '{}' after retries: {}",
-                            file_node.name, e
-                        ));
-                    }
-                }
-            };
-
-            let target_path = folder_dest.join(&file_node.relative_path);
-            if let Some(parent) = target_path.parent() {
-                let _ = tokio::fs::create_dir_all(parent).await;
-            }
-
-            let file_key = file_node
-                .key
-                .clone()
-                .ok_or_else(|| format!("Missing key for {}", file_node.name))?;
-
-            if let Err(e) = download_single_file(
-                &file_node.handle,
-                &file_node.name,
-                Some(&link.handle),
-                &download_url,
-                file_node.size,
-                file_key.aes_key,
-                file_key.nonce,
-                file_key.expected_mac,
-                &target_path,
-                Arc::clone(&mega),
-                Arc::clone(&direct_http),
-                Arc::clone(&gw_http),
-                Arc::clone(&pool),
-                Arc::clone(&rate_limiter),
-                Arc::clone(&downloaded_so_far),
-                total_bytes,
-                start_time,
-                workers_per_file,
-                Arc::clone(&task_info),
-                Arc::clone(&completed_chunks_map),
-                Arc::clone(&using_proxies),
-                Arc::clone(&settings),
-                Arc::clone(&last_host_509_at),
-                Arc::clone(&last_509_cmd_at),
-                cancel_token.clone(),
-            )
-            .await
-            {
-                error!(
-                    "Failed to download file '{}' (handle: {}): {}",
-                    file_node.name, file_node.handle, e
-                );
-                return Err(e);
-            }
-
-            drop(permit);
-
-            info!("Finalizing file '{}'...", file_node.name);
-            info!("Completed file [{}/{}]: '{}'", file_idx, total_files, file_node.name);
-        }
+        download_folder_files(
+            Some(&link.handle),
+            folder_specs,
+            total_bytes,
+            max_concurrent_files,
+            workers_per_file,
+            mega,
+            direct_http,
+            gw_http,
+            pool,
+            rate_limiter,
+            downloaded_so_far,
+            start_time,
+            task_info,
+            completed_chunks_map,
+            using_proxies,
+            settings,
+            last_host_509_at,
+            last_509_cmd_at,
+            cancel_token,
+        )
+        .await?;
 
         info!("Folder transfer '{}' completed ({}/{} files)", folder_title, total_files, total_files);
     } else {
@@ -2126,7 +2158,317 @@ async fn refresh_storage_url_debounced(
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct FolderFileSpec {
+    pub handle: String,
+    pub name: String,
+    pub size: u64,
+    pub aes_key: [u8; 16],
+    pub nonce: [u8; 8],
+    pub expected_mac: [u32; 2],
+    pub target_path: PathBuf,
+    pub pre_resolved_url: Option<String>,
+}
+
+/// Downloads a batch of folder files concurrently using a `JoinSet` bounded by `max_concurrent_files`,
+/// releasing each file's semaphore permit before CPU/disk CBC-MAC verification so the next file
+/// begins network transfers immediately.
+#[allow(clippy::too_many_arguments)]
+pub async fn download_folder_files(
+    folder_handle: Option<&str>,
+    files: Vec<FolderFileSpec>,
+    total_bytes: u64,
+    max_concurrent_files: usize,
+    workers_per_file: usize,
+    mega: Arc<MegaClient>,
+    direct_http: Arc<Client>,
+    gw_http: Arc<Client>,
+    pool: Arc<ProxyPool>,
+    rate_limiter: Arc<RateLimiter>,
+    downloaded_so_far: Arc<AtomicU64>,
+    start_time: Instant,
+    task_info: Arc<RwLock<TaskInfo>>,
+    completed_chunks_map: Arc<RwLock<HashMap<String, HashSet<usize>>>>,
+    using_proxies: Arc<AtomicBool>,
+    settings: Arc<RwLock<AppSettings>>,
+    last_host_509_at: Arc<RwLock<Option<Instant>>>,
+    last_509_cmd_at: Arc<RwLock<Option<Instant>>>,
+    cancel_token: CancellationToken,
+) -> Result<(), String> {
+    let total_files = files.len();
+    let file_semaphore = Arc::new(Semaphore::new(max_concurrent_files.max(1)));
+    let folder_cancel = cancel_token.child_token();
+    let folder_active_workers = Arc::new(AtomicUsize::new(0));
+    let folder_last_bytes_time = Arc::new(parking_lot::Mutex::new(Instant::now()));
+
+    // Folder-level Live Speed Decay Monitor shared across concurrent files
+    let decay_cancel = folder_cancel.child_token();
+    let decay_task_info = Arc::clone(&task_info);
+    let decay_cum = Arc::clone(&downloaded_so_far);
+    let decay_last_bytes = Arc::clone(&folder_last_bytes_time);
+    tokio::spawn(async move {
+        let mut prev_bytes = decay_cum.load(Ordering::Relaxed);
+        let mut prev_time = Instant::now();
+        while !decay_cancel.is_cancelled() {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if decay_cancel.is_cancelled() {
+                break;
+            }
+            let now = Instant::now();
+            let curr_bytes = decay_cum.load(Ordering::Relaxed);
+            let dt = now.duration_since(prev_time).as_secs_f64();
+            let idle = decay_last_bytes.lock().elapsed();
+
+            let speed_mbps = if idle >= Duration::from_secs(2) || dt < 0.1 {
+                0.0
+            } else {
+                let delta = curr_bytes.saturating_sub(prev_bytes);
+                let bps = delta as f64 / dt;
+                ((bps / (1024.0 * 1024.0)) * 10.0).round() / 10.0
+            };
+
+            prev_bytes = curr_bytes;
+            prev_time = now;
+
+            let mut info = decay_task_info.write().await;
+            if info.status == TaskStatus::Downloading {
+                info.speed_mbps = speed_mbps;
+                let remaining_b = total_bytes.saturating_sub(curr_bytes);
+                info.eta_seconds = if speed_mbps > 0.05 {
+                    (remaining_b as f64 / (speed_mbps * 1024.0 * 1024.0)) as u64
+                } else {
+                    0
+                };
+            }
+        }
+    });
+
+    let mut join_set: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
+    let folder_handle_owned = folder_handle.map(|s| s.to_string());
+
+    for (idx, file_spec) in files.into_iter().enumerate() {
+        if cancel_token.is_cancelled() {
+            break;
+        }
+
+        let permit = loop {
+            tokio::select! {
+                _ = cancel_token.cancelled() => {
+                    folder_cancel.cancel();
+                    join_set.abort_all();
+                    while join_set.join_next().await.is_some() {}
+                    return Ok(());
+                }
+                Some(res) = join_set.join_next(), if !join_set.is_empty() => {
+                    match res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            folder_cancel.cancel();
+                            join_set.abort_all();
+                            while join_set.join_next().await.is_some() {}
+                            return Err(e);
+                        }
+                        Err(e) => {
+                            folder_cancel.cancel();
+                            join_set.abort_all();
+                            while join_set.join_next().await.is_some() {}
+                            return Err(format!("Folder file worker panicked: {}", e));
+                        }
+                    }
+                }
+                p = file_semaphore.clone().acquire_owned() => {
+                    break p.map_err(|e| e.to_string())?;
+                }
+            }
+        };
+
+        let file_idx = idx + 1;
+        let chunks_count = ChunkIterator::new(file_spec.size).count();
+        let root_handle_opt = folder_handle_owned.clone();
+
+        let mega = Arc::clone(&mega);
+        let direct_http = Arc::clone(&direct_http);
+        let gw_http = Arc::clone(&gw_http);
+        let pool = Arc::clone(&pool);
+        let rate_limiter = Arc::clone(&rate_limiter);
+        let downloaded_so_far = Arc::clone(&downloaded_so_far);
+        let task_info = Arc::clone(&task_info);
+        let completed_chunks_map = Arc::clone(&completed_chunks_map);
+        let using_proxies = Arc::clone(&using_proxies);
+        let settings = Arc::clone(&settings);
+        let last_host_509_at = Arc::clone(&last_host_509_at);
+        let last_509_cmd_at = Arc::clone(&last_509_cmd_at);
+        let file_cancel = folder_cancel.clone();
+        let folder_active_workers = Arc::clone(&folder_active_workers);
+        let folder_last_bytes_time = Arc::clone(&folder_last_bytes_time);
+
+        join_set.spawn(async move {
+            info!(
+                "Starting file [{}/{}]: '{}' ({} bytes, {} chunks)",
+                file_idx, total_files, file_spec.name, file_spec.size, chunks_count
+            );
+
+            let download_url = if let Some(pre_url) = file_spec.pre_resolved_url {
+                pre_url
+            } else {
+                let root_handle = root_handle_opt
+                    .as_deref()
+                    .ok_or_else(|| format!("Missing folder handle for {}", file_spec.name))?;
+                info!("Fetching storage URL for '{}'...", file_spec.name);
+                tokio::select! {
+                    _ = file_cancel.cancelled() => {
+                        drop(permit);
+                        return Ok(());
+                    }
+                    r = mega.get_folder_file_url(root_handle, &file_spec.handle) => match r {
+                        Ok((url, _)) => url,
+                        Err(e) => {
+                            error!(
+                                "Failed to fetch storage URL for file '{}' (handle: {}) after retries: {}",
+                                file_spec.name, file_spec.handle, e
+                            );
+                            return Err(format!(
+                                "Failed to get storage URL for '{}' after retries: {}",
+                                file_spec.name, e
+                            ));
+                        }
+                    }
+                }
+            };
+
+            if let Some(parent) = file_spec.target_path.parent() {
+                let _ = tokio::fs::create_dir_all(parent).await;
+            }
+
+            if let Err(e) = download_single_file_inner(
+                &file_spec.handle,
+                &file_spec.name,
+                root_handle_opt.as_deref(),
+                &download_url,
+                file_spec.size,
+                file_spec.aes_key,
+                file_spec.nonce,
+                file_spec.expected_mac,
+                &file_spec.target_path,
+                mega,
+                direct_http,
+                gw_http,
+                pool,
+                rate_limiter,
+                downloaded_so_far,
+                total_bytes,
+                start_time,
+                workers_per_file,
+                task_info,
+                completed_chunks_map,
+                using_proxies,
+                settings,
+                last_host_509_at,
+                last_509_cmd_at,
+                file_cancel,
+                Some(permit),
+                Some(folder_active_workers),
+                Some(folder_last_bytes_time),
+            )
+            .await
+            {
+                error!(
+                    "Failed to download file '{}' (handle: {}): {}",
+                    file_spec.name, file_spec.handle, e
+                );
+                return Err(e);
+            }
+
+            info!("Finalizing file '{}'...", file_spec.name);
+            info!("Completed file [{}/{}]: '{}'", file_idx, total_files, file_spec.name);
+            Ok(())
+        });
+    }
+
+    while let Some(res) = join_set.join_next().await {
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                folder_cancel.cancel();
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+                return Err(e);
+            }
+            Err(e) => {
+                folder_cancel.cancel();
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+                return Err(format!("Folder file worker panicked: {}", e));
+            }
+        }
+    }
+    folder_cancel.cancel();
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn download_single_file(
+    file_handle: &str,
+    file_name: &str,
+    folder_handle: Option<&str>,
+    storage_url: &str,
+    file_size: u64,
+    aes_key: [u8; 16],
+    nonce: [u8; 8],
+    expected_mac: [u32; 2],
+    out_path: &Path,
+    mega_client: Arc<MegaClient>,
+    direct_http: Arc<Client>,
+    gw_http: Arc<Client>,
+    pool: Arc<ProxyPool>,
+    rate_limiter: Arc<RateLimiter>,
+    cumulative_bytes: Arc<AtomicU64>,
+    grand_total_bytes: u64,
+    start_time: Instant,
+    concurrency_limit: usize,
+    task_info: Arc<RwLock<TaskInfo>>,
+    completed_chunks_map: Arc<RwLock<HashMap<String, HashSet<usize>>>>,
+    using_proxies: Arc<AtomicBool>,
+    settings: Arc<RwLock<AppSettings>>,
+    last_host_509_at: Arc<RwLock<Option<Instant>>>,
+    last_509_cmd_at: Arc<RwLock<Option<Instant>>>,
+    cancel_token: CancellationToken,
+) -> Result<(), String> {
+    download_single_file_inner(
+        file_handle,
+        file_name,
+        folder_handle,
+        storage_url,
+        file_size,
+        aes_key,
+        nonce,
+        expected_mac,
+        out_path,
+        mega_client,
+        direct_http,
+        gw_http,
+        pool,
+        rate_limiter,
+        cumulative_bytes,
+        grand_total_bytes,
+        start_time,
+        concurrency_limit,
+        task_info,
+        completed_chunks_map,
+        using_proxies,
+        settings,
+        last_host_509_at,
+        last_509_cmd_at,
+        cancel_token,
+        None,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_single_file_inner(
     file_handle: &str,
     file_name: &str,
     folder_handle: Option<&str>,
@@ -2152,6 +2494,9 @@ pub async fn download_single_file(
     last_host_509_at: Arc<RwLock<Option<Instant>>>,
     last_509_cmd_at: Arc<RwLock<Option<Instant>>>,
     cancel_token: CancellationToken,
+    mut file_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    shared_active_workers: Option<Arc<AtomicUsize>>,
+    shared_last_bytes_time: Option<Arc<parking_lot::Mutex<Instant>>>,
 ) -> Result<(), String> {
     let (temp_chunk_dir, verify_cbc_mac) = {
         let s = settings.read().await;
@@ -2343,55 +2688,63 @@ pub async fn download_single_file(
         let file_cancel = cancel_token.child_token();
 
         let remaining = total_chunks.saturating_sub(completed_chunks_count);
-        let concurrency = concurrency_limit.min(remaining).max(1);
+        let concurrency = if remaining <= 2 {
+            concurrency_limit.min(remaining.max(3)).max(1)
+        } else {
+            concurrency_limit.min(remaining).max(1)
+        };
         let mut handles = Vec::with_capacity(concurrency);
-        let active_workers = Arc::new(AtomicUsize::new(0));
+        let spawn_local_decay = shared_active_workers.is_none();
+        let active_workers = shared_active_workers.unwrap_or_else(|| Arc::new(AtomicUsize::new(0)));
 
         let current_storage_url = Arc::new(RwLock::new(storage_url.to_string()));
         let refresh_lock = Arc::new(tokio::sync::Mutex::new(Instant::now()));
-        let last_bytes_time = Arc::new(parking_lot::Mutex::new(Instant::now()));
+        let last_bytes_time = shared_last_bytes_time
+            .unwrap_or_else(|| Arc::new(parking_lot::Mutex::new(Instant::now())));
 
         // Automatic Live Speed Decay Monitor (cleanly decays to 0.0 MB/s within 2 seconds of inactivity)
-        let decay_cancel = file_cancel.child_token();
-        let decay_task_info = Arc::clone(&task_info);
-        let decay_cum = Arc::clone(&cumulative_bytes);
-        let decay_last_bytes = Arc::clone(&last_bytes_time);
-        tokio::spawn(async move {
-            let mut prev_bytes = decay_cum.load(Ordering::Relaxed);
-            let mut prev_time = Instant::now();
-            while !decay_cancel.is_cancelled() {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                if decay_cancel.is_cancelled() {
-                    break;
-                }
-                let now = Instant::now();
-                let curr_bytes = decay_cum.load(Ordering::Relaxed);
-                let dt = now.duration_since(prev_time).as_secs_f64();
-                let idle = decay_last_bytes.lock().elapsed();
+        if spawn_local_decay {
+            let decay_cancel = file_cancel.child_token();
+            let decay_task_info = Arc::clone(&task_info);
+            let decay_cum = Arc::clone(&cumulative_bytes);
+            let decay_last_bytes = Arc::clone(&last_bytes_time);
+            tokio::spawn(async move {
+                let mut prev_bytes = decay_cum.load(Ordering::Relaxed);
+                let mut prev_time = Instant::now();
+                while !decay_cancel.is_cancelled() {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    if decay_cancel.is_cancelled() {
+                        break;
+                    }
+                    let now = Instant::now();
+                    let curr_bytes = decay_cum.load(Ordering::Relaxed);
+                    let dt = now.duration_since(prev_time).as_secs_f64();
+                    let idle = decay_last_bytes.lock().elapsed();
 
-                let speed_mbps = if idle >= Duration::from_secs(2) || dt < 0.1 {
-                    0.0
-                } else {
-                    let delta = curr_bytes.saturating_sub(prev_bytes);
-                    let bps = delta as f64 / dt;
-                    ((bps / (1024.0 * 1024.0)) * 10.0).round() / 10.0
-                };
-
-                prev_bytes = curr_bytes;
-                prev_time = now;
-
-                let mut info = decay_task_info.write().await;
-                if info.status == TaskStatus::Downloading {
-                    info.speed_mbps = speed_mbps;
-                    let remaining_b = grand_total_bytes.saturating_sub(curr_bytes);
-                    info.eta_seconds = if speed_mbps > 0.05 {
-                        (remaining_b as f64 / (speed_mbps * 1024.0 * 1024.0)) as u64
+                    let speed_mbps = if idle >= Duration::from_secs(2) || dt < 0.1 {
+                        0.0
                     } else {
-                        0
+                        let delta = curr_bytes.saturating_sub(prev_bytes);
+                        let bps = delta as f64 / dt;
+                        ((bps / (1024.0 * 1024.0)) * 10.0).round() / 10.0
                     };
+
+                    prev_bytes = curr_bytes;
+                    prev_time = now;
+
+                    let mut info = decay_task_info.write().await;
+                    if info.status == TaskStatus::Downloading {
+                        info.speed_mbps = speed_mbps;
+                        let remaining_b = grand_total_bytes.saturating_sub(curr_bytes);
+                        info.eta_seconds = if speed_mbps > 0.05 {
+                            (remaining_b as f64 / (speed_mbps * 1024.0 * 1024.0)) as u64
+                        } else {
+                            0
+                        };
+                    }
                 }
-            }
-        });
+            });
+        }
 
         for worker_id in 0..concurrency {
             let scheduler = Arc::clone(&scheduler);
@@ -2431,7 +2784,7 @@ pub async fn download_single_file(
 
                         enum AcquireAction {
                             Found(ChunkInfo, usize),
-                            Wait,
+                            Wait(Option<Duration>),
                             Done,
                         }
 
@@ -2443,21 +2796,32 @@ pub async fn download_single_file(
                                 AcquireAction::Found(c, att)
                             } else if let Some((c, att)) = sched.acquire_speculative_tail_chunk(worker_id, concurrency) {
                                 info!(
-                                    "Worker #{} acquired speculative tail retry for chunk #{} of '{}'",
-                                    worker_id, c.index, file_name_str
+                                    "Worker #{} acquired speculative tail racer (wave {}) for chunk #{} of '{}'",
+                                    worker_id, att, c.index, file_name_str
                                 );
                                 AcquireAction::Found(c, att)
                             } else if sched.active_in_flight() == 0 {
                                 AcquireAction::Done
                             } else {
-                                AcquireAction::Wait
+                                AcquireAction::Wait(sched.next_tail_wake_delay(
+                                    worker_id,
+                                    concurrency,
+                                    TAIL_SPECULATIVE_DELAY,
+                                ))
                             }
                         };
 
                         match action {
                             AcquireAction::Done => break 'worker_loop,
                             AcquireAction::Found(c, att) => break (c, att),
-                            AcquireAction::Wait => {
+                            AcquireAction::Wait(Some(delay)) => {
+                                tokio::select! {
+                                    _ = cancel.cancelled() => break 'worker_loop,
+                                    _ = chunk_notify.notified() => continue,
+                                    _ = tokio::time::sleep(delay) => continue,
+                                }
+                            }
+                            AcquireAction::Wait(None) => {
                                 tokio::select! {
                                     _ = cancel.cancelled() => break 'worker_loop,
                                     _ = chunk_notify.notified() => continue,
@@ -2496,6 +2860,9 @@ pub async fn download_single_file(
                         let (cli, cand, addr) = cached_client.as_ref().unwrap();
                         (Arc::clone(cli), cand.as_ref().map(Arc::clone), addr.clone())
                     } else {
+                        let available = pool.proxy_available_notified();
+                        tokio::pin!(available);
+                        available.as_mut().enable();
                         let candidates = pool.get_mega_healthy_candidates_ordered(20, &s.proxy_selection_order);
                         if let Some(candidate) = candidates.first() {
                             let cand_addr = candidate.addr.to_string();
@@ -2516,18 +2883,24 @@ pub async fn download_single_file(
                             (arc_cli, arc_cand, cand_addr)
                         } else {
                             cached_client = None;
-                            warn!("All proxies cooling down, waiting 5s before retrying...");
+                            pool.request_scrape_if_low(10);
+                            warn!("All proxies cooling down, waiting for fresh proxies before retrying...");
+                            scheduler.lock().release_worker_slot(chunk.index, worker_id);
+                            chunk_notify.notify_waiters();
+                            let active_now = active_workers.fetch_sub(1, Ordering::Relaxed).saturating_sub(1);
                             {
                                 let mut info = task_info.write().await;
-                                info.error = Some("All proxies cooling down, waiting 5s before retrying...".to_string());
+                                info.error = Some("All proxies cooling down, waiting for fresh proxies...".to_string());
                                 info.speed_mbps = 0.0;
                                 info.eta_seconds = 0;
+                                info.active_workers = active_now;
                             }
-                            let _ = scheduler.lock().mark_retry(chunk.index, MAX_CHUNK_RETRIES);
-                            chunk_notify.notify_waiters();
-                            tokio::time::sleep(Duration::from_secs(5)).await;
-                            active_workers.fetch_sub(1, Ordering::Relaxed);
-                            continue;
+                            tokio::select! {
+                                _ = cancel.cancelled() => break 'worker_loop,
+                                _ = &mut available => {}
+                                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                            }
+                            continue 'worker_loop;
                         }
                     };
 
@@ -2544,25 +2917,48 @@ pub async fn download_single_file(
 
                     let download_fut = async {
                         let range_path_url = format!("{}/{}", current_url, chunk.path_range());
-                        let mut resp = match active_http.get(&range_path_url).send().await {
-                            Ok(r) if r.status().is_success() => r,
-                            Ok(r) if r.status() == StatusCode::FORBIDDEN => {
+                        let first_send = tokio::time::timeout(
+                            TTFB_TIMEOUT,
+                            active_http.get(&range_path_url).send(),
+                        )
+                        .await;
+                        let mut resp = match first_send {
+                            Ok(Ok(r)) if r.status().is_success() => r,
+                            Ok(Ok(r)) if r.status() == StatusCode::FORBIDDEN => {
                                 return Err(MegaError::ApiError(403));
                             }
-                            Ok(r) if r.status() == StatusCode::GONE => {
+                            Ok(Ok(r)) if r.status() == StatusCode::GONE => {
                                 return Err(MegaError::ApiError(410));
                             }
-                            Ok(r) if r.status() == StatusCode::from_u16(509).unwrap_or(StatusCode::TOO_MANY_REQUESTS) => {
+                            Ok(Ok(r)) if r.status() == StatusCode::from_u16(509).unwrap_or(StatusCode::TOO_MANY_REQUESTS) => {
                                 return Err(MegaError::OverQuota);
+                            }
+                            Ok(Err(e)) if e.is_timeout() || e.is_connect() => {
+                                return Err(MegaError::Http(e));
+                            }
+                            Err(_) => {
+                                return Err(MegaError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "TTFB watchdog: response headers timed out after 10s",
+                                )));
                             }
                             _ => {
                                 let range_val = format!("bytes={}-{}", chunk.offset, chunk.end_offset() - 1);
-                                let r2 = active_http
-                                    .get(&current_url)
-                                    .header("Range", range_val)
-                                    .send()
-                                    .await
-                                    .map_err(MegaError::Http)?;
+                                let r2 = tokio::time::timeout(
+                                    TTFB_TIMEOUT,
+                                    active_http
+                                        .get(&current_url)
+                                        .header("Range", range_val)
+                                        .send(),
+                                )
+                                .await
+                                .map_err(|_| {
+                                    MegaError::Io(std::io::Error::new(
+                                        std::io::ErrorKind::TimedOut,
+                                        "TTFB watchdog: fallback response headers timed out after 10s",
+                                    ))
+                                })?
+                                .map_err(MegaError::Http)?;
 
                                 if r2.status() == StatusCode::FORBIDDEN {
                                     return Err(MegaError::ApiError(403));
@@ -2585,7 +2981,7 @@ pub async fn download_single_file(
                             Ordering::Relaxed,
                         );
 
-                        // Strict Per-Read Stall Timeout on Chunk Streams (abort immediately after 6s of no progress)
+                        // Strict Per-Read Stall Timeout + Rolling Throughput Watchdog on Chunk Streams
                         const PER_READ_NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(6);
                         let mut plaintext = Vec::with_capacity(chunk.size as usize);
                         loop {
@@ -2601,6 +2997,22 @@ pub async fn download_single_file(
                                     }
                                     *last_bytes_time_ref.lock() = Instant::now();
                                     plaintext.extend_from_slice(&bytes);
+
+                                    let stream_elapsed = chunk_start.elapsed();
+                                    if stream_elapsed > SLOW_STREAM_GRACE {
+                                        let avg_bps = plaintext.len() as f64 / stream_elapsed.as_secs_f64();
+                                        if avg_bps < SLOW_STREAM_MIN_BPS {
+                                            drop(resp);
+                                            return Err(MegaError::Io(std::io::Error::new(
+                                                std::io::ErrorKind::TimedOut,
+                                                format!(
+                                                    "Slow stream aborted: {:.1} KB/s after {:.1}s (< 50 KB/s)",
+                                                    avg_bps / 1024.0,
+                                                    stream_elapsed.as_secs_f64()
+                                                ),
+                                            )));
+                                        }
+                                    }
                                 }
                                 Ok(Ok(None)) => break,
                                 Ok(Err(e)) => {
@@ -2737,6 +3149,7 @@ pub async fn download_single_file(
                             if let Some(candidate) = proxy_candidate {
                                 info!("Proxy {} hit MEGA 509 quota; marking on cooldown", candidate.addr);
                                 candidate.mark_mega_509_cooldown(Duration::from_secs(s.sticky_509_seconds.max(3600)));
+                                pool.request_scrape_if_low(10);
                             } else {
                                 warn!("Direct host connection hit MEGA 509 quota; switching workers to rotating proxy pool!");
                                 *last_host_509_at.write().await = Some(Instant::now());
@@ -2790,7 +3203,19 @@ pub async fn download_single_file(
                         Ok(Err(e)) => {
                             cached_client = None;
                             if let Some(candidate) = proxy_candidate {
-                                pool.record_failure_at_all_levels(candidate.addr, Duration::from_secs(s.proxy_ban_seconds.max(60)));
+                                let err_msg = e.to_string();
+                                if err_msg.contains("Slow stream aborted:") {
+                                    pool.bench_slow_proxy(
+                                        candidate.addr,
+                                        candidate.proto,
+                                        Duration::from_secs(s.proxy_ban_seconds.max(60)),
+                                    );
+                                } else {
+                                    pool.record_failure_at_all_levels(
+                                        candidate.addr,
+                                        Duration::from_secs(s.proxy_ban_seconds.max(60)),
+                                    );
+                                }
                             }
                             if scheduler.lock().is_completed(chunk.index) {
                                 info!("Chunk #{} had error ({}) after being completed by another worker; ignoring", chunk.index, e);
@@ -2966,27 +3391,38 @@ pub async fn download_single_file(
     }
     drop(shared_file);
 
-    // CBC-MAC Integrity Verification
+    // Release folder concurrency permit before CPU/disk CBC-MAC verification so next file begins network transfers immediately
+    drop(file_permit.take());
+
+    // CBC-MAC Integrity Verification (offloaded to blocking pool with single reusable <=1 MiB buffer)
     if verify_cbc_mac {
-        let mut file = tokio::fs::File::open(&active_path)
-            .await
-            .map_err(|e| format!("Failed to open {} for CBC-MAC check: {}", active_path.display(), e))?;
-        let mut accumulator = FileMacAccumulator::new(&aes_key);
-        for chunk in ChunkIterator::new(file_size) {
-            file.seek(SeekFrom::Start(chunk.offset))
-                .await
-                .map_err(|e| format!("Seek failed during CBC-MAC check: {}", e))?;
-            let mut buf = vec![0u8; chunk.size as usize];
-            file.read_exact(&mut buf)
-                .await
-                .map_err(|e| format!("Read failed during CBC-MAC check: {}", e))?;
-            let chunk_mac = compute_chunk_mac(&aes_key, &nonce, &buf);
-            accumulator.accumulate(&chunk_mac);
-        }
-        accumulator
-            .verify(expected_mac)
-            .map_err(|e| format!("CBC-MAC integrity verification mismatch for {}: {}", file_handle, e))?;
-        drop(file); // Explicitly drop file handle after verification!
+        let verify_path = active_path.clone();
+        let verify_handle = file_handle.to_string();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            use std::io::{Read, Seek};
+            let mut file = std::fs::File::open(&verify_path)
+                .map_err(|e| format!("Failed to open {} for CBC-MAC check: {}", verify_path.display(), e))?;
+            let mut accumulator = FileMacAccumulator::new(&aes_key);
+            let mut buf = vec![0u8; 1024 * 1024];
+            for chunk in ChunkIterator::new(file_size) {
+                let chunk_len = chunk.size as usize;
+                if buf.len() < chunk_len {
+                    buf.resize(chunk_len, 0);
+                }
+                file.seek(SeekFrom::Start(chunk.offset))
+                    .map_err(|e| format!("Seek failed during CBC-MAC check: {}", e))?;
+                file.read_exact(&mut buf[..chunk_len])
+                    .map_err(|e| format!("Read failed during CBC-MAC check: {}", e))?;
+                let chunk_mac = compute_chunk_mac(&aes_key, &nonce, &buf[..chunk_len]);
+                accumulator.accumulate(&chunk_mac);
+            }
+            accumulator
+                .verify(expected_mac)
+                .map_err(|e| format!("CBC-MAC integrity verification mismatch for {}: {}", verify_handle, e))?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("CBC-MAC verification task panicked: {}", e))??;
         info!("CBC-MAC verified successfully for {}", file_handle);
     }
 
@@ -3129,11 +3565,27 @@ mod tests {
         // No more pending chunks
         assert!(scheduler.acquire_next_chunk(2).is_none());
 
-        // Max workers = 4. Remaining uncompleted chunks = 2 < 4 -> tail phase!
-        // Worker 2 should speculatively acquire chunk 3
-        let (spec_chunk, attempt) = scheduler.acquire_speculative_tail_chunk(2, 4).unwrap();
+        // Max workers = 4. Remaining uncompleted chunks = 2 <= 2 -> tail phase!
+        // Respects 2s speculative grace delay initially
+        assert!(scheduler.acquire_speculative_tail_chunk(2, 4).is_none());
+
+        // After 2s grace elapses, up to 3 concurrent racers can acquire chunk 3 without burning retry_attempts
+        scheduler.backdate_in_flight_for_test(3, Duration::from_secs(3));
+        scheduler.backdate_in_flight_for_test(4, Duration::from_secs(3));
+
+        let (spec_chunk, wave1) = scheduler.acquire_speculative_tail_chunk(2, 4).unwrap();
         assert_eq!(spec_chunk.index, 3);
-        assert_eq!(attempt, 1);
+        assert_eq!(wave1, 1);
+        assert_eq!(scheduler.retry_attempts(3), 0);
+
+        let (spec_chunk2, wave2) = scheduler.acquire_speculative_tail_chunk(3, 4).unwrap();
+        assert_eq!(spec_chunk2.index, 3);
+        assert_eq!(wave2, 2);
+        assert_eq!(scheduler.retry_attempts(3), 0);
+
+        // 4th racer moves on to chunk 4 (capped at 3 concurrent racers on chunk 3)
+        let (spec_chunk4, _) = scheduler.acquire_speculative_tail_chunk(4, 4).unwrap();
+        assert_eq!(spec_chunk4.index, 4);
 
         // Worker 2 finishes chunk 3 first
         assert!(scheduler.mark_completed(3));
@@ -3142,6 +3594,266 @@ mod tests {
         // Worker 0 later finishes chunk 3 -> duplicate ignored
         assert!(!scheduler.mark_completed(3));
         assert_eq!(scheduler.completed_count(), 4);
+    }
+
+    #[test]
+    fn test_empty_pool_release_does_not_burn_max_retries() {
+        let chunks: Vec<ChunkInfo> = (0..2)
+            .map(|i| ChunkInfo {
+                index: i,
+                offset: (i * 1024) as u64,
+                size: 1024,
+            })
+            .collect();
+        let mut scheduler = ChunkScheduler::new(chunks, 2048, &HashSet::new());
+
+        // Simulate waiting on an empty proxy pool far more than MAX_CHUNK_RETRIES (8) times
+        for _ in 0..20 {
+            let (c, attempt) = scheduler.acquire_next_chunk(0).expect("chunk 0 must remain acquirable");
+            assert_eq!(c.index, 0);
+            assert_eq!(attempt, 0);
+            scheduler.release_worker_slot(0, 0);
+        }
+
+        assert_eq!(scheduler.retry_attempts(0), 0);
+        let (c, attempt) = scheduler.acquire_next_chunk(1).unwrap();
+        assert_eq!(c.index, 0);
+        assert_eq!(attempt, 0);
+    }
+
+    #[tokio::test]
+    async fn test_empty_pool_wait_wakes_on_proxy_add_without_burning_retries() {
+        use looker_mega::MegaKey;
+        use looker_protocol::ProxyProto;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let file_size: u64 = 65_536;
+        let plain = vec![0x5Au8; file_size as usize];
+        let key = MegaKey::from_base64_key("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").unwrap();
+        let mut enc = plain.clone();
+        decrypt_ctr(&key.aes_key, &key.nonce, 0, &mut enc);
+
+        let mut acc = FileMacAccumulator::new(&key.aes_key);
+        let mac = compute_chunk_mac(&key.aes_key, &key.nonce, &plain);
+        acc.accumulate(&mac);
+        let expected_mac = acc.finish();
+
+        // 1. Mock storage server
+        let storage_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let storage_addr = storage_listener.local_addr().unwrap();
+        let cancel_srv = CancellationToken::new();
+        let cancel_storage = cancel_srv.clone();
+        let enc_arc = Arc::new(enc);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel_storage.cancelled() => break,
+                    res = storage_listener.accept() => {
+                        let Ok((mut sock, _)) = res else { break; };
+                        let data = Arc::clone(&enc_arc);
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 2048];
+                            let _ = sock.read(&mut buf).await;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let _ = sock.write_all(&data).await;
+                            let _ = sock.flush().await;
+                        });
+                    }
+                }
+            }
+        });
+
+        // 2. Minimal local SOCKS5 proxy
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let cancel_proxy = cancel_srv.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel_proxy.cancelled() => break,
+                    res = proxy_listener.accept() => {
+                        let Ok((mut client, _)) = res else { break; };
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 256];
+                            if client.read(&mut buf).await.unwrap_or(0) < 2 {
+                                return;
+                            }
+                            let _ = client.write_all(&[0x05, 0x00]).await;
+                            let n = match client.read(&mut buf).await {
+                                Ok(n) if n >= 10 => n,
+                                _ => return,
+                            };
+                            if buf[1] != 0x01 || buf[3] != 0x01 {
+                                return;
+                            }
+                            let ip = std::net::Ipv4Addr::new(buf[4], buf[5], buf[6], buf[7]);
+                            let port = u16::from_be_bytes([buf[8], buf[9]]);
+                            let _ = n;
+                            if let Ok(mut upstream) = tokio::net::TcpStream::connect((ip, port)).await {
+                                let _ = client.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+                                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        let temp_dir = std::env::temp_dir().join(format!("looker_empty_pool_wake_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let out_path = temp_dir.join("test_file.bin");
+
+        let pool = Arc::new(ProxyPool::new());
+        let mut settings = AppSettings::default();
+        settings.routing_mode = "force_proxy".to_string();
+        settings.verify_cbc_mac = true;
+        let settings_arc = Arc::new(RwLock::new(settings));
+
+        let task_info = Arc::new(RwLock::new(TaskInfo {
+            id: "task-empty-pool".to_string(),
+            title: "Empty Pool Test".to_string(),
+            category: "General".to_string(),
+            status: TaskStatus::Downloading,
+            total_bytes: file_size,
+            downloaded_bytes: 0,
+            progress_percent: 0.0,
+            speed_mbps: 0.0,
+            eta_seconds: 0,
+            output_path: out_path.to_string_lossy().to_string(),
+            error: None,
+            routing_mode: "force_proxy".to_string(),
+            active_workers: 0,
+        }));
+
+        // Add a healthy proxy after 200ms while workers are parked on empty pool
+        let pool_adder = Arc::clone(&pool);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            pool_adder.add_or_update(looker_pool::CheckedProxy {
+                addr: proxy_addr,
+                proto: ProxyProto::Socks5,
+                latency: Duration::from_millis(5),
+                exit_ip: None,
+                anonymity: looker_pool::AnonymityLevel::Elite,
+                geo: None,
+                throughput_bps: 10_000_000,
+            });
+        });
+
+        let url = format!("http://{}/file", storage_addr);
+        let dl_res = tokio::time::timeout(
+            Duration::from_secs(3),
+            download_single_file(
+                "hEmpty01",
+                "test_file.bin",
+                None,
+                &url,
+                file_size,
+                key.aes_key,
+                key.nonce,
+                expected_mac,
+                &out_path,
+                Arc::new(MegaClient::new(None)),
+                Arc::new(Client::new()),
+                Arc::new(Client::new()),
+                pool,
+                Arc::new(RateLimiter::new(0.0)),
+                Arc::new(AtomicU64::new(0)),
+                file_size,
+                Instant::now(),
+                4,
+                task_info,
+                Arc::new(RwLock::new(HashMap::new())),
+                Arc::new(AtomicBool::new(true)),
+                settings_arc,
+                Arc::new(RwLock::new(None)),
+                Arc::new(RwLock::new(None)),
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("download_single_file must wake promptly when proxy is added (well under 5s)");
+
+        assert!(dl_res.is_ok(), "download failed: {:?}", dl_res);
+        assert_eq!(std::fs::read(&out_path).unwrap(), plain);
+
+        cancel_srv.cancel();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_empty_pool_wait_exits_immediately_on_cancel() {
+        let temp_dir = std::env::temp_dir().join(format!("looker_empty_pool_cancel_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let out_path = temp_dir.join("cancelled.bin");
+
+        let mut settings = AppSettings::default();
+        settings.routing_mode = "force_proxy".to_string();
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            cancel_trigger.cancel();
+        });
+
+        let task_info = Arc::new(RwLock::new(TaskInfo {
+            id: "task-empty-cancel".to_string(),
+            title: "Cancel Empty Pool".to_string(),
+            category: "General".to_string(),
+            status: TaskStatus::Downloading,
+            total_bytes: 65_536,
+            downloaded_bytes: 0,
+            progress_percent: 0.0,
+            speed_mbps: 0.0,
+            eta_seconds: 0,
+            output_path: out_path.to_string_lossy().to_string(),
+            error: None,
+            routing_mode: "force_proxy".to_string(),
+            active_workers: 0,
+        }));
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(1),
+            download_single_file(
+                "hCancel01",
+                "cancelled.bin",
+                None,
+                "http://127.0.0.1:9/file",
+                65_536,
+                [0u8; 16],
+                [0u8; 8],
+                [0, 0],
+                &out_path,
+                Arc::new(MegaClient::new(None)),
+                Arc::new(Client::new()),
+                Arc::new(Client::new()),
+                Arc::new(ProxyPool::new()),
+                Arc::new(RateLimiter::new(0.0)),
+                Arc::new(AtomicU64::new(0)),
+                65_536,
+                Instant::now(),
+                2,
+                task_info,
+                Arc::new(RwLock::new(HashMap::new())),
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(RwLock::new(settings)),
+                Arc::new(RwLock::new(None)),
+                Arc::new(RwLock::new(None)),
+                cancel,
+            ),
+        )
+        .await
+        .expect("empty-pool wait must exit promptly when CancellationToken fires");
+
+        assert!(res.is_err());
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[tokio::test]

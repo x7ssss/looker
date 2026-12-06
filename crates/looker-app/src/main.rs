@@ -100,6 +100,7 @@ fn main() {
                         break;
                     }
 
+                    pool_scrape.set_scraping(true);
                     info!("[LOOKER APP] Running periodic candidate scrape & validation...");
                     if let Ok(candidates) = scraper.collect_all().await {
                         let mut all_to_check = candidates;
@@ -135,9 +136,13 @@ fn main() {
                             );
                         }
                     }
+                    pool_scrape.set_scraping(false);
 
                     tokio::select! {
                         _ = scraper_cancel.cancelled() => break,
+                        _ = pool_scrape.scrape_notified() => {
+                            info!("[LOOKER APP] Low proxy pool (<10 non-509 healthy); triggering early scrape & validation...");
+                        }
                         _ = tokio::time::sleep(Duration::from_secs(900)) => {}
                     }
                 }

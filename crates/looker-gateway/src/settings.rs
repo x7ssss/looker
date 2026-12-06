@@ -44,7 +44,7 @@ pub struct AppSettings {
     #[serde(default = "default_proxy_selection_order")]
     pub proxy_selection_order: String,
 
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub reset_proxy_per_chunk: bool,
 
     #[serde(default = "default_proxy_ban_seconds")]
@@ -118,7 +118,7 @@ impl Default for AppSettings {
             routing_mode: default_routing_mode(),
             sticky_509_seconds: default_sticky_509_seconds(),
             proxy_selection_order: default_proxy_selection_order(),
-            reset_proxy_per_chunk: true,
+            reset_proxy_per_chunk: false,
             proxy_ban_seconds: default_proxy_ban_seconds(),
             stall_watchdog_seconds: default_stall_watchdog_seconds(),
             upstream_proxy: None,
@@ -283,7 +283,7 @@ mod tests {
         assert_eq!(settings.sticky_509_seconds, 3600);
         assert_eq!(settings.proxy_selection_order, "sequential");
         assert!(settings.verify_cbc_mac);
-        assert!(settings.reset_proxy_per_chunk);
+        assert!(!settings.reset_proxy_per_chunk);
         assert!(!settings.clipboard_monitor);
         assert!(!settings.auto_accept_folders);
         assert!(!settings.freeze_before_start);

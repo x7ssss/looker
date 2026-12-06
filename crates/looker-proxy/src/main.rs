@@ -205,6 +205,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         break;
                     }
 
+                    pool_clone.set_scraping(true);
                     info!("Running periodic proxy harvest & validation pipeline...");
 
                     // 1. Collect candidates from public sources
@@ -233,6 +234,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .await;
                         scraper_clone.record_survivors(&verified);
                     }
+                    pool_clone.set_scraping(false);
 
                     // 4. Hard 3-strike dead prune
                     let pruned = pool_clone.prune_dead();
@@ -271,6 +273,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         _ = scraper_cancel.cancelled() => {
                             debug!("Background scraper loop cancelled.");
                             break;
+                        }
+                        _ = pool_clone.scrape_notified() => {
+                            info!("Low proxy pool (<10 non-509 healthy); triggering early proxy harvest...");
                         }
                         _ = tokio::time::sleep(Duration::from_secs(scrape_interval)) => {}
                     }

@@ -346,3 +346,209 @@ fn test_sanitize_folder_name() {
     assert_eq!(sanitize_folder_name("Trailing Dot....   "), "Trailing Dot");
     assert_eq!(sanitize_folder_name("   "), "Folder");
 }
+
+#[tokio::test]
+async fn test_concurrent_folder_files_pipeline_with_spawn_blocking_cbc_mac() {
+    use looker_gateway::download::{download_folder_files, FolderFileSpec};
+    use std::sync::atomic::AtomicUsize;
+
+    let file_size: u64 = 262_144; // 2 x 128 KiB chunks per file
+    let plain1 = vec![0x11u8; file_size as usize];
+    let plain2 = vec![0x22u8; file_size as usize];
+    let plain3 = vec![0x33u8; file_size as usize];
+
+    let aes_key = [0x42u8; 16];
+    let nonce = [0x24u8; 8];
+
+    let encrypt_and_mac = |plain: &[u8]| -> (Vec<u8>, [u32; 2]) {
+        let mut enc = plain.to_vec();
+        decrypt_ctr(&aes_key, &nonce, 0, &mut enc);
+        let mut acc = FileMacAccumulator::new(&aes_key);
+        for chunk in ChunkIterator::new(plain.len() as u64) {
+            let mac = compute_chunk_mac(
+                &aes_key,
+                &nonce,
+                &plain[chunk.offset as usize..chunk.end_offset() as usize],
+            );
+            acc.accumulate(&mac);
+        }
+        (enc, acc.finish())
+    };
+
+    let (enc1, mac1) = encrypt_and_mac(&plain1);
+    let (enc2, mac2) = encrypt_and_mac(&plain2);
+    let (enc3, mac3) = encrypt_and_mac(&plain3);
+
+    let files_data = Arc::new(vec![enc1, enc2, enc3]);
+    let active_file_requests = Arc::new(AtomicUsize::new(0));
+    let peak_concurrent_requests = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = listener.local_addr().unwrap();
+    let cancel_server = CancellationToken::new();
+    let cancel_srv = cancel_server.clone();
+
+    let files_srv = Arc::clone(&files_data);
+    let active_srv = Arc::clone(&active_file_requests);
+    let peak_srv = Arc::clone(&peak_concurrent_requests);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = cancel_srv.cancelled() => break,
+                res = listener.accept() => {
+                    let Ok((mut socket, _)) = res else { break; };
+                    let fdata = Arc::clone(&files_srv);
+                    let active = Arc::clone(&active_srv);
+                    let peak = Arc::clone(&peak_srv);
+
+                    tokio::spawn(async move {
+                        let cur = active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        peak.fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
+
+                        let mut buf = vec![0u8; 4096];
+                        let n = match socket.read(&mut buf).await {
+                            Ok(n) if n > 0 => n,
+                            _ => {
+                                active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                                return;
+                            }
+                        };
+                        let req_str = String::from_utf8_lossy(&buf[..n]);
+                        let first_line = req_str.lines().next().unwrap_or("");
+                        let path = first_line.split_whitespace().nth(1).unwrap_or("");
+
+                        let (file_idx, range_str) = if let Some(r) = path.strip_prefix("/f0/") {
+                            (0usize, r)
+                        } else if let Some(r) = path.strip_prefix("/f1/") {
+                            (1usize, r)
+                        } else if let Some(r) = path.strip_prefix("/f2/") {
+                            (2usize, r)
+                        } else {
+                            active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                            return;
+                        };
+
+                        // Brief delay so concurrent files visibly overlap in-flight
+                        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+                        let data = &fdata[file_idx];
+                        let (start, end) = if let Some(dash) = range_str.find('-') {
+                            let s = range_str[..dash].parse::<usize>().unwrap_or(0);
+                            let e = range_str[dash + 1..].parse::<usize>().unwrap_or(data.len().saturating_sub(1));
+                            (s, (e + 1).min(data.len()))
+                        } else {
+                            (0, data.len())
+                        };
+                        let slice = &data[start..end];
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        let _ = socket.write_all(slice).await;
+                        let _ = socket.flush().await;
+                        active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    });
+                }
+            }
+        }
+    });
+
+    let test_dir = std::env::temp_dir().join(format!("looker_concurrent_folder_{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&test_dir).await;
+    tokio::fs::create_dir_all(&test_dir).await.unwrap();
+
+    let out1 = test_dir.join("file0.bin");
+    let out2 = test_dir.join("file1.bin");
+    let out3 = test_dir.join("file2.bin");
+    let grand_total = file_size * 3;
+
+    let specs = vec![
+        FolderFileSpec {
+            handle: "h_f0".to_string(),
+            name: "file0.bin".to_string(),
+            size: file_size,
+            aes_key,
+            nonce,
+            expected_mac: mac1,
+            target_path: out1.clone(),
+            pre_resolved_url: Some(format!("http://{}/f0", server_addr)),
+        },
+        FolderFileSpec {
+            handle: "h_f1".to_string(),
+            name: "file1.bin".to_string(),
+            size: file_size,
+            aes_key,
+            nonce,
+            expected_mac: mac2,
+            target_path: out2.clone(),
+            pre_resolved_url: Some(format!("http://{}/f1", server_addr)),
+        },
+        FolderFileSpec {
+            handle: "h_f2".to_string(),
+            name: "file2.bin".to_string(),
+            size: file_size,
+            aes_key,
+            nonce,
+            expected_mac: mac3,
+            target_path: out3.clone(),
+            pre_resolved_url: Some(format!("http://{}/f2", server_addr)),
+        },
+    ];
+
+    let mut settings = AppSettings::default();
+    settings.verify_cbc_mac = true;
+    let task_info = Arc::new(RwLock::new(TaskInfo {
+        id: "task-concurrent-folder".to_string(),
+        title: "Concurrent Folder".to_string(),
+        category: "General".to_string(),
+        status: TaskStatus::Downloading,
+        total_bytes: grand_total,
+        downloaded_bytes: 0,
+        progress_percent: 0.0,
+        speed_mbps: 0.0,
+        eta_seconds: 0,
+        output_path: test_dir.to_string_lossy().to_string(),
+        error: None,
+        routing_mode: "passive".to_string(),
+        active_workers: 0,
+    }));
+
+    let cumulative = Arc::new(AtomicU64::new(0));
+    let res = download_folder_files(
+        Some("root_folder"),
+        specs,
+        grand_total,
+        3, // max_concurrent_files = 3
+        2, // workers_per_file = 2
+        Arc::new(MegaClient::new(None)),
+        Arc::new(Client::new()),
+        Arc::new(Client::new()),
+        Arc::new(ProxyPool::new()),
+        Arc::new(RateLimiter::new(0.0)),
+        Arc::clone(&cumulative),
+        Instant::now(),
+        Arc::clone(&task_info),
+        Arc::new(RwLock::new(HashMap::new())),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(RwLock::new(settings)),
+        Arc::new(RwLock::new(None)),
+        Arc::new(RwLock::new(None)),
+        CancellationToken::new(),
+    )
+    .await;
+
+    assert!(res.is_ok(), "Concurrent folder download failed: {:?}", res);
+    assert_eq!(cumulative.load(std::sync::atomic::Ordering::Relaxed), grand_total);
+    assert_eq!(tokio::fs::read(&out1).await.unwrap(), plain1);
+    assert_eq!(tokio::fs::read(&out2).await.unwrap(), plain2);
+    assert_eq!(tokio::fs::read(&out3).await.unwrap(), plain3);
+    assert!(
+        peak_concurrent_requests.load(std::sync::atomic::Ordering::SeqCst) >= 3,
+        "Expected concurrent files to overlap (peak >= 3), got {}",
+        peak_concurrent_requests.load(std::sync::atomic::Ordering::SeqCst)
+    );
+
+    cancel_server.cancel();
+    let _ = tokio::fs::remove_dir_all(&test_dir).await;
+}
