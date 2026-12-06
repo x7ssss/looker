@@ -8,6 +8,6 @@ pub use item::{
     SLOW_PROXY_THRESHOLD_BPS,
 };
 pub use pool::{
-    export_disk_hierarchy, ApiStatus, HealthyByProto, PoolStats, ProxyApiItem, ProxyPool,
-    SelectionStrategy,
+    export_disk_hierarchy, parse_proxy_line, ApiStatus, HealthyByProto, PoolStats, ProxyApiItem,
+    ProxyPool, SelectionStrategy,
 };

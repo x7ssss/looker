@@ -370,7 +370,7 @@ pub fn load_warm_boot_candidates<P: AsRef<std::path::Path>>(path: P) -> Vec<Cand
     if let Ok(checked) = serde_json::from_str::<Vec<looker_pool::CheckedProxy>>(&content) {
         for cp in checked {
             if !crate::bogon::is_bogon(cp.addr.ip()) && seen.insert((cp.addr, cp.proto)) {
-                candidates.push(CandidateProxy::new(cp.addr, Some(cp.proto)));
+                candidates.push(CandidateProxy::new(cp.addr, Some(cp.proto)).with_custom(cp.is_custom));
             }
         }
         if !candidates.is_empty() {
@@ -382,7 +382,7 @@ pub fn load_warm_boot_candidates<P: AsRef<std::path::Path>>(path: P) -> Vec<Cand
     if let Ok(snapshots) = serde_json::from_str::<Vec<looker_pool::ProxySnapshot>>(&content) {
         for ps in snapshots {
             if ps.healthy && !crate::bogon::is_bogon(ps.addr.ip()) && seen.insert((ps.addr, ps.proto)) {
-                candidates.push(CandidateProxy::new(ps.addr, Some(ps.proto)));
+                candidates.push(CandidateProxy::new(ps.addr, Some(ps.proto)).with_custom(ps.is_custom));
             }
         }
         if !candidates.is_empty() {
@@ -421,6 +421,7 @@ mod tests {
                 anonymity: AnonymityLevel::Elite,
                 geo: None,
                 throughput_bps: 0,
+                is_custom: false,
             },
             CheckedProxy {
                 addr: addr2,
@@ -430,6 +431,7 @@ mod tests {
                 anonymity: AnonymityLevel::Elite,
                 geo: None,
                 throughput_bps: 0,
+                is_custom: false,
             },
         ];
 
@@ -524,6 +526,7 @@ mod tests {
             anonymity: AnonymityLevel::Elite,
             geo: None,
             throughput_bps: 0,
+            is_custom: false,
         }]);
 
         let reloaded = load_feed_stats_from_disk(&stats_file);

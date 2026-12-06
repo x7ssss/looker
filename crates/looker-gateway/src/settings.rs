@@ -47,6 +47,9 @@ pub struct AppSettings {
     #[serde(default)]
     pub reset_proxy_per_chunk: bool,
 
+    #[serde(default = "default_true")]
+    pub prioritize_custom_proxies: bool,
+
     #[serde(default = "default_proxy_ban_seconds")]
     pub proxy_ban_seconds: u64,
 
@@ -119,6 +122,7 @@ impl Default for AppSettings {
             sticky_509_seconds: default_sticky_509_seconds(),
             proxy_selection_order: default_proxy_selection_order(),
             reset_proxy_per_chunk: false,
+            prioritize_custom_proxies: true,
             proxy_ban_seconds: default_proxy_ban_seconds(),
             stall_watchdog_seconds: default_stall_watchdog_seconds(),
             upstream_proxy: None,

@@ -45,6 +45,13 @@ fn main() {
     let geo_setup = Arc::clone(&geo_resolver);
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .on_window_event(|window, event| {
             // Prevent window close from killing background proxy/downloads
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -176,12 +183,13 @@ fn main() {
             let cancel_tray = cancel_token_setup.clone();
             let pool_tray = Arc::clone(&pool_setup);
 
-            let mut tray_builder = TrayIconBuilder::new()
+            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
                 .menu(&menu)
                 .tooltip("Looker")
                 .on_menu_event(move |app, event| match event.id.as_ref() {
                     "show" => {
                         if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.unminimize();
                             let _ = window.show();
                             let _ = window.set_focus();
                         }
@@ -194,6 +202,7 @@ fn main() {
                         cancel_tray.cancel();
                         let out_dir = std::path::Path::new("out");
                         let _ = pool_tray.export_to_dir(out_dir);
+                        let _ = app.remove_tray_by_id("main-tray");
                         app.exit(0);
                     }
                     _ => {}
@@ -206,6 +215,7 @@ fn main() {
                     {
                         let app = tray.app_handle();
                         if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.unminimize();
                             let _ = window.show();
                             let _ = window.set_focus();
                         }
@@ -272,6 +282,11 @@ fn main() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("Error while running Looker desktop application");
+        .build(tauri::generate_context!())
+        .expect("Error while building Looker desktop application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                let _ = app_handle.remove_tray_by_id("main-tray");
+            }
+        });
 }

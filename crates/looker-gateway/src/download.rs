@@ -1047,6 +1047,7 @@ impl DownloadManager {
         queue_path: PathBuf,
     ) -> Self {
         settings.sanitize();
+        pool.set_prioritize_custom(settings.prioritize_custom_proxies);
         let speed_mbps = settings.speed_limit_mbps.max(0.0);
         let rate_limiter = Arc::new(RateLimiter::new(speed_mbps));
         let config = DownloaderConfig {
@@ -1216,6 +1217,7 @@ impl DownloadManager {
     /// Updates application settings, enforces constraints, persists to disk, and applies rate limit.
     pub async fn update_settings(&self, mut new_settings: AppSettings) -> AppSettings {
         new_settings.sanitize();
+        self.pool.set_prioritize_custom(new_settings.prioritize_custom_proxies);
         let speed_mbps = new_settings.speed_limit_mbps.max(0.0);
         self.rate_limiter.set_limit(speed_mbps);
 
@@ -2863,6 +2865,7 @@ async fn download_single_file_inner(
                         let available = pool.proxy_available_notified();
                         tokio::pin!(available);
                         available.as_mut().enable();
+                        pool.set_prioritize_custom(s.prioritize_custom_proxies);
                         let candidates = pool.get_mega_healthy_candidates_ordered(20, &s.proxy_selection_order);
                         if let Some(candidate) = candidates.first() {
                             let cand_addr = candidate.addr.to_string();
@@ -3743,6 +3746,7 @@ mod tests {
                 anonymity: looker_pool::AnonymityLevel::Elite,
                 geo: None,
                 throughput_bps: 10_000_000,
+                is_custom: false,
             });
         });
 

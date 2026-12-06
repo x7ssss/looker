@@ -57,6 +57,8 @@ pub struct CheckedProxy {
     pub geo: Option<GeoInfo>,
     #[serde(default)]
     pub throughput_bps: u64,
+    #[serde(default)]
+    pub is_custom: bool,
 }
 
 impl CheckedProxy {
@@ -84,6 +86,8 @@ pub struct ProxySnapshot {
     pub throughput_bps: u64,
     #[serde(default)]
     pub slow_strikes: u32,
+    #[serde(default)]
+    pub is_custom: bool,
 }
 
 #[derive(Debug)]
@@ -104,6 +108,7 @@ pub struct ProxyItem {
     pub geo: Option<GeoInfo>,
     pub created_at: Instant,
     pub mega_cooldown_until: parking_lot::RwLock<Option<Instant>>,
+    pub is_custom: bool,
 }
 
 impl ProxyItem {
@@ -132,7 +137,13 @@ impl ProxyItem {
             geo,
             created_at: Instant::now(),
             mega_cooldown_until: parking_lot::RwLock::new(None),
+            is_custom: false,
         }
+    }
+
+    pub fn with_custom(mut self, is_custom: bool) -> Self {
+        self.is_custom = is_custom;
+        self
     }
 
     pub fn new_validated(
@@ -388,6 +399,7 @@ impl ProxyItem {
             mega_cooldown: self.is_mega_cooldown(),
             throughput_bps: self.throughput_bps.load(Ordering::Relaxed),
             slow_strikes: self.slow_strikes.load(Ordering::Relaxed),
+            is_custom: self.is_custom,
         }
     }
 
@@ -400,6 +412,7 @@ impl ProxyItem {
             anonymity: self.anonymity,
             geo: self.geo.clone(),
             throughput_bps: self.throughput_bps.load(Ordering::Relaxed),
+            is_custom: self.is_custom,
         }
     }
 }

@@ -276,6 +276,7 @@ impl ProxyChecker {
                     anonymity,
                     geo: geo_opt,
                     throughput_bps: 0,
+                    is_custom: candidate.is_custom,
                 })
             };
 

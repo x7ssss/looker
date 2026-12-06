@@ -17,6 +17,8 @@ pub struct CandidateProxy {
     pub proto: Option<ProxyProto>,
     pub username: Option<String>,
     pub password: Option<String>,
+    #[serde(default)]
+    pub is_custom: bool,
 }
 
 impl CandidateProxy {
@@ -26,7 +28,13 @@ impl CandidateProxy {
             proto,
             username: None,
             password: None,
+            is_custom: false,
         }
+    }
+
+    pub fn with_custom(mut self, is_custom: bool) -> Self {
+        self.is_custom = is_custom;
+        self
     }
 }
 
@@ -116,6 +124,7 @@ impl CandidateExtractor {
                 proto,
                 username,
                 password,
+                is_custom: false,
             });
         }
 

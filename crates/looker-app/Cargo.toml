@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-single-instance = "2"
 looker-gateway = { path = "../looker-gateway" }
 looker-pool = { path = "../looker-pool" }
 looker-scraper = { path = "../looker-scraper" }

@@ -473,23 +473,8 @@ async fn handle_client(
             Ok(req) => {
                 let mut count = 0;
                 for line in req.proxies {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let (proto, addr_str) = if let Some(rest) = trimmed.strip_prefix("socks5://") {
-                        (ProxyProto::Socks5, rest)
-                    } else if let Some(rest) = trimmed.strip_prefix("socks4://") {
-                        (ProxyProto::Socks4, rest)
-                    } else if let Some(rest) = trimmed.strip_prefix("http://") {
-                        (ProxyProto::HttpConnect, rest)
-                    } else if let Some(rest) = trimmed.strip_prefix("https://") {
-                        (ProxyProto::HttpConnect, rest)
-                    } else {
-                        (ProxyProto::Socks5, trimmed)
-                    };
-                    if let Ok(addr) = addr_str.parse::<std::net::SocketAddr>() {
-                        if pool.add(addr, proto, None) {
+                    if let Some((addr, proto)) = looker_pool::parse_proxy_line(&line) {
+                        if pool.add_custom(addr, proto, None) {
                             count += 1;
                         }
                     }

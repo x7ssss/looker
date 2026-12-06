@@ -63,6 +63,71 @@ pub struct ProxyApiItem {
     pub score: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub country: Option<String>,
+    #[serde(default)]
+    pub is_custom: bool,
+}
+
+/// Parses a single proxy specification line (`socks5://ip:port`, `socks4://ip:port`,
+/// `http://ip:port`, `https://ip:port`, or bare `ip:port` defaulting to SOCKS5).
+pub fn parse_proxy_line(line: &str) -> Option<(SocketAddr, ProxyProto)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let (proto, addr_str) = if let Some(rest) = trimmed.strip_prefix("socks5://") {
+        (ProxyProto::Socks5, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("socks4://") {
+        (ProxyProto::Socks4, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        (ProxyProto::HttpConnect, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("https://") {
+        (ProxyProto::HttpConnect, rest)
+    } else {
+        (ProxyProto::Socks5, trimmed)
+    };
+    addr_str.trim().parse::<SocketAddr>().ok().map(|addr| (addr, proto))
+}
+
+fn select_ordered_tier(
+    mut candidates: Vec<Arc<ProxyItem>>,
+    max_candidates: usize,
+    order: &str,
+    prioritize_custom: bool,
+) -> Vec<Arc<ProxyItem>> {
+    if prioritize_custom {
+        let (mut custom, mut public): (Vec<Arc<ProxyItem>>, Vec<Arc<ProxyItem>>) =
+            candidates.into_iter().partition(|i| i.is_custom);
+        if !custom.is_empty() {
+            order_candidates(&mut custom, order);
+            custom.truncate(max_candidates);
+            custom
+        } else {
+            order_candidates(&mut public, order);
+            public.truncate(max_candidates);
+            public
+        }
+    } else {
+        order_candidates(&mut candidates, order);
+        candidates.truncate(max_candidates);
+        candidates
+    }
+}
+
+fn order_candidates(list: &mut [Arc<ProxyItem>], order: &str) {
+    if order.eq_ignore_ascii_case("random") {
+        use rand::seq::SliceRandom;
+        let mut rng = rand::thread_rng();
+        list.shuffle(&mut rng);
+    } else {
+        sort_by_composite_score(list);
+        // Light top-6 jitter among highest-scoring nodes to spread chunk load without pulling in slow proxies
+        let top_window = list.len().min(6);
+        if top_window > 1 {
+            use rand::seq::SliceRandom;
+            let mut rng = rand::thread_rng();
+            list[..top_window].shuffle(&mut rng);
+        }
+    }
 }
 
 fn sort_by_composite_score(items: &mut [Arc<ProxyItem>]) {
@@ -99,6 +164,7 @@ fn item_to_api(item: &ProxyItem) -> ProxyApiItem {
         speed_kbps,
         score,
         country: item.geo.as_ref().and_then(|g| g.country_code.clone()),
+        is_custom: item.is_custom,
     }
 }
 
@@ -111,6 +177,7 @@ pub struct ProxyPool {
     checked_count: AtomicUsize,
     working_count: AtomicUsize,
     is_scraping: std::sync::atomic::AtomicBool,
+    prioritize_custom: std::sync::atomic::AtomicBool,
 
     // Three-tier failure tracking and cooldowns:
     host_failures: RwLock<HashMap<IpAddr, u32>>,
@@ -141,6 +208,7 @@ impl ProxyPool {
             checked_count: AtomicUsize::new(0),
             working_count: AtomicUsize::new(0),
             is_scraping: std::sync::atomic::AtomicBool::new(false),
+            prioritize_custom: std::sync::atomic::AtomicBool::new(true),
             host_failures: RwLock::new(HashMap::new()),
             host_cooldowns: RwLock::new(HashMap::new()),
             subnet_failures: RwLock::new(HashMap::new()),
@@ -156,37 +224,60 @@ impl ProxyPool {
         self
     }
 
-    /// Adds or updates a checked proxy in the registry.
-    /// If existing, updates latency (EMA), resets consecutive failures, and marks healthy.
-    /// If new, registers the proxy in the active pool.
-    pub fn add_or_update(&self, proxy: CheckedProxy) {
-        {
-            let mut fastest = self.fastest.write();
-            fastest.retain(|p| !(p.addr == proxy.addr && p.proto == proxy.proto));
-            fastest.push(proxy.clone());
-            fastest.sort_by_key(|p| p.latency);
-            fastest.truncate(10);
-        }
+    /// Controls whether healthy custom (`is_custom = true`) proxies are strictly prioritized
+    /// ahead of public proxies (`true`, default) or ranked together in a single pool (`false`).
+    pub fn set_prioritize_custom(&self, val: bool) {
+        self.prioritize_custom.store(val, Ordering::Relaxed);
+    }
 
+    pub fn prioritize_custom(&self) -> bool {
+        self.prioritize_custom.load(Ordering::Relaxed)
+    }
+
+    /// Adds or updates a checked proxy in the registry.
+    /// If existing, updates latency (EMA), resets consecutive failures, and marks healthy,
+    /// while preserving `is_custom = true` so public scraping never downgrades a user-imported proxy.
+    /// If new, registers the proxy in the active pool.
+    pub fn add_or_update(&self, mut proxy: CheckedProxy) {
         let mut items = self.items.write();
-        if let Some(existing) = items
+        if let Some(pos) = items
             .iter()
-            .find(|i| i.addr == proxy.addr && i.proto == proxy.proto)
+            .position(|i| i.addr == proxy.addr && i.proto == proxy.proto)
         {
-            existing.record_success(proxy.latency);
-            if proxy.throughput_bps > 0 {
-                let old_bps = existing.throughput_bps.load(Ordering::Relaxed);
-                let new_bps = if old_bps == 0 {
-                    proxy.throughput_bps
-                } else {
-                    (old_bps * 3 + proxy.throughput_bps) / 4
-                };
-                existing.throughput_bps.store(new_bps, Ordering::Relaxed);
+            let existing_is_custom = items[pos].is_custom;
+            if existing_is_custom {
+                proxy.is_custom = true;
             }
-            existing.consecutive_failures.store(0, Ordering::Relaxed);
-            existing.total_failures.store(0, Ordering::Relaxed);
-            existing.healthy.store(true, Ordering::Release);
-            existing.circuit_open_until_epoch_ms.store(0, Ordering::Relaxed);
+
+            if !existing_is_custom && proxy.is_custom {
+                let upgraded = ProxyItem::new_validated(
+                    proxy.addr,
+                    proxy.proto,
+                    proxy.latency,
+                    proxy.throughput_bps,
+                    proxy.anonymity,
+                    proxy.exit_ip,
+                    proxy.geo.clone(),
+                )
+                .with_custom(true);
+                items[pos] = Arc::new(upgraded);
+            } else {
+                let existing = &items[pos];
+                existing.record_success(proxy.latency);
+                if proxy.throughput_bps > 0 {
+                    let old_bps = existing.throughput_bps.load(Ordering::Relaxed);
+                    let new_bps = if old_bps == 0 {
+                        proxy.throughput_bps
+                    } else {
+                        (old_bps * 3 + proxy.throughput_bps) / 4
+                    };
+                    existing.throughput_bps.store(new_bps, Ordering::Relaxed);
+                }
+                existing.consecutive_failures.store(0, Ordering::Relaxed);
+                existing.total_failures.store(0, Ordering::Relaxed);
+                existing.healthy.store(true, Ordering::Release);
+                existing.circuit_open_until_epoch_ms.store(0, Ordering::Relaxed);
+            }
         } else {
             let item = ProxyItem::new_validated(
                 proxy.addr,
@@ -195,8 +286,9 @@ impl ProxyPool {
                 proxy.throughput_bps,
                 proxy.anonymity,
                 proxy.exit_ip,
-                proxy.geo,
-            );
+                proxy.geo.clone(),
+            )
+            .with_custom(proxy.is_custom);
             items.push(Arc::new(item));
         }
 
@@ -205,13 +297,72 @@ impl ProxyPool {
             Ordering::Relaxed,
         );
         drop(items);
+
+        {
+            let mut fastest = self.fastest.write();
+            fastest.retain(|p| !(p.addr == proxy.addr && p.proto == proxy.proto));
+            fastest.push(proxy);
+            fastest.sort_by_key(|p| p.latency);
+            fastest.truncate(10);
+        }
+
         self.proxy_available_notify.notify_waiters();
     }
 
-    /// Backwards-compatible simple registration.
+    /// Backwards-compatible simple registration for scraped/public proxies (`is_custom = false`).
     pub fn add(&self, addr: SocketAddr, proto: ProxyProto, geo: Option<GeoInfo>) -> bool {
+        self.add_with_custom(addr, proto, geo, false)
+    }
+
+    /// Registers a user-imported custom proxy (`is_custom = true`).
+    /// If the same endpoint was already present as a scraped proxy, upgrades it to `is_custom = true`
+    /// and clears any cooldown/failure state.
+    pub fn add_custom(&self, addr: SocketAddr, proto: ProxyProto, geo: Option<GeoInfo>) -> bool {
+        self.add_with_custom(addr, proto, geo, true)
+    }
+
+    fn add_with_custom(
+        &self,
+        addr: SocketAddr,
+        proto: ProxyProto,
+        geo: Option<GeoInfo>,
+        is_custom: bool,
+    ) -> bool {
         let mut items = self.items.write();
-        if items.iter().any(|item| item.addr == addr && item.proto == proto) {
+        if let Some(pos) = items.iter().position(|item| item.addr == addr && item.proto == proto) {
+            if is_custom {
+                let existing = &items[pos];
+                if !existing.is_custom {
+                    let upgraded = ProxyItem::new(
+                        addr,
+                        proto,
+                        Duration::from_millis(existing.latency_ms.load(Ordering::Relaxed)),
+                        existing.anonymity,
+                        existing.exit_ip,
+                        geo.or_else(|| existing.geo.clone()),
+                    )
+                    .with_custom(true);
+                    items[pos] = Arc::new(upgraded);
+                    self.working_count.store(
+                        items.iter().filter(|i| i.is_healthy()).count(),
+                        Ordering::Relaxed,
+                    );
+                    drop(items);
+                    self.proxy_available_notify.notify_waiters();
+                    return true;
+                }
+                existing.consecutive_failures.store(0, Ordering::Relaxed);
+                existing.total_failures.store(0, Ordering::Relaxed);
+                existing.healthy.store(true, Ordering::Release);
+                existing.circuit_open_until_epoch_ms.store(0, Ordering::Relaxed);
+                existing.clear_mega_cooldown();
+                self.working_count.store(
+                    items.iter().filter(|i| i.is_healthy()).count(),
+                    Ordering::Relaxed,
+                );
+                drop(items);
+                self.proxy_available_notify.notify_waiters();
+            }
             return false;
         }
 
@@ -222,35 +373,53 @@ impl ProxyPool {
             AnonymityLevel::Elite,
             None,
             geo,
-        );
+        )
+        .with_custom(is_custom);
         items.push(Arc::new(item));
+        self.working_count.store(
+            items.iter().filter(|i| i.is_healthy()).count(),
+            Ordering::Relaxed,
+        );
         drop(items);
         self.proxy_available_notify.notify_waiters();
         true
     }
 
-    /// Selects a healthy proxy according to the specified strategy without locking selection loops.
+    /// Selects a healthy proxy according to the specified strategy without locking selection loops,
+    /// strictly preferring healthy custom proxies before falling back to public proxies.
     pub fn select(&self, strategy: SelectionStrategy) -> Result<Arc<ProxyItem>, PoolError> {
         let items = self.items.read();
-        let healthy: Vec<&Arc<ProxyItem>> = items.iter().filter(|i| i.is_healthy()).collect();
+        let healthy: Vec<Arc<ProxyItem>> = items
+            .iter()
+            .filter(|i| i.is_healthy())
+            .map(Arc::clone)
+            .collect();
 
         if healthy.is_empty() {
             return Err(PoolError::NoProxiesAvailable);
         }
 
+        let tier = if self.prioritize_custom.load(Ordering::Relaxed) {
+            let (custom, public): (Vec<Arc<ProxyItem>>, Vec<Arc<ProxyItem>>) =
+                healthy.into_iter().partition(|i| i.is_custom);
+            if !custom.is_empty() { custom } else { public }
+        } else {
+            healthy
+        };
+
         match strategy {
             SelectionStrategy::RoundRobin => {
-                let idx = self.rr_index.fetch_add(1, Ordering::Relaxed) % healthy.len();
-                Ok(Arc::clone(healthy[idx]))
+                let idx = self.rr_index.fetch_add(1, Ordering::Relaxed) % tier.len();
+                Ok(Arc::clone(&tier[idx]))
             }
             SelectionStrategy::LowestLatency => {
-                let non_cooldown: Vec<Arc<ProxyItem>> = healthy
+                let non_cooldown: Vec<Arc<ProxyItem>> = tier
                     .iter()
                     .filter(|i| !self.is_ip_or_subnet_cooldown(i.addr))
-                    .map(|i| Arc::clone(i))
+                    .map(Arc::clone)
                     .collect();
                 let mut sorted = if non_cooldown.is_empty() {
-                    healthy.into_iter().cloned().collect()
+                    tier
                 } else {
                     non_cooldown
                 };
@@ -262,13 +431,14 @@ impl ProxyPool {
             }
             SelectionStrategy::Random => {
                 let mut rng = rand::thread_rng();
-                let idx = rng.gen_range(0..healthy.len());
-                Ok(Arc::clone(healthy[idx]))
+                let idx = rng.gen_range(0..tier.len());
+                Ok(Arc::clone(&tier[idx]))
             }
         }
     }
 
-    /// Returns a list of healthy proxies ranked by composite score (success rate, throughput, latency).
+    /// Returns a list of healthy proxies ranked by strict tier (custom first, then public)
+    /// and composite score (success rate, throughput, latency).
     pub fn get_healthy_candidates(&self, max_candidates: usize) -> Vec<Arc<ProxyItem>> {
         let items = self.items.read();
         let mut healthy: Vec<Arc<ProxyItem>> = items
@@ -277,10 +447,33 @@ impl ProxyPool {
             .map(Arc::clone)
             .collect();
 
-        sort_by_composite_score(&mut healthy);
+        if self.prioritize_custom.load(Ordering::Relaxed) {
+            let (mut custom, mut public): (Vec<Arc<ProxyItem>>, Vec<Arc<ProxyItem>>) =
+                healthy.into_iter().partition(|i| i.is_custom);
+            sort_by_composite_score(&mut custom);
+            sort_by_composite_score(&mut public);
+            custom.extend(public);
+            custom.truncate(max_candidates);
+            custom
+        } else {
+            sort_by_composite_score(&mut healthy);
+            healthy.truncate(max_candidates);
+            healthy
+        }
+    }
 
-        healthy.truncate(max_candidates);
-        healthy
+    /// Returns the number of healthy custom proxies that are not on MEGA 509, host IP, or /24 subnet cooldown.
+    pub fn mega_healthy_custom_count(&self) -> usize {
+        let items = self.items.read();
+        items
+            .iter()
+            .filter(|i| {
+                i.is_custom
+                    && i.is_healthy()
+                    && !i.is_mega_cooldown()
+                    && !self.is_ip_or_subnet_cooldown(i.addr)
+            })
+            .count()
     }
 
     /// Returns the number of healthy proxies that are not on MEGA 509, host IP, or /24 subnet cooldown.
@@ -324,22 +517,26 @@ impl ProxyPool {
         true
     }
 
-    /// Returns healthy proxy candidates that are not on MEGA 509 cooldown, ordered by "sequential" (composite score descending) or "random".
-    /// If all healthy proxies are in cooldown, falls back to regular healthy candidates to prevent hard stalls.
+    /// Returns healthy proxy candidates that are not on MEGA 509 cooldown, using strict two-tier priority:
+    /// Tier 1: `is_custom == true` (returned exclusively while any healthy non-509 custom proxy exists)
+    /// Tier 2: `is_custom == false` (public fallback once all custom proxies are on 509/cooldown)
+    /// If all healthy proxies are in cooldown, falls back to regular healthy candidates (still preferring custom first).
     pub fn get_mega_healthy_candidates_ordered(&self, max_candidates: usize, order: &str) -> Vec<Arc<ProxyItem>> {
         let mut trigger_low_scrape = false;
         let result = {
             let items = self.items.read();
-            let mut mega_healthy: Vec<Arc<ProxyItem>> = items
+            let mega_healthy: Vec<Arc<ProxyItem>> = items
                 .iter()
                 .filter(|i| i.is_healthy() && !i.is_mega_cooldown() && !self.is_ip_or_subnet_cooldown(i.addr))
                 .map(Arc::clone)
                 .collect();
 
+            // Count total healthy non-509 proxies so public fallback stays warm before custom proxies run dry.
             if mega_healthy.len() < 10 {
                 trigger_low_scrape = true;
             }
 
+            let prioritize_custom = self.prioritize_custom.load(Ordering::Relaxed);
             if mega_healthy.is_empty() {
                 let mut fallback: Vec<Arc<ProxyItem>> = items
                     .iter()
@@ -349,39 +546,9 @@ impl ProxyPool {
                 if fallback.is_empty() {
                     fallback = items.iter().filter(|i| i.is_healthy()).map(Arc::clone).collect();
                 }
-                if order.eq_ignore_ascii_case("random") {
-                    use rand::seq::SliceRandom;
-                    let mut rng = rand::thread_rng();
-                    fallback.shuffle(&mut rng);
-                } else {
-                    sort_by_composite_score(&mut fallback);
-                    let top_window = fallback.len().min(6);
-                    if top_window > 1 {
-                        use rand::seq::SliceRandom;
-                        let mut rng = rand::thread_rng();
-                        fallback[..top_window].shuffle(&mut rng);
-                    }
-                }
-                fallback.truncate(max_candidates);
-                fallback
+                select_ordered_tier(fallback, max_candidates, order, prioritize_custom)
             } else {
-                if order.eq_ignore_ascii_case("random") {
-                    use rand::seq::SliceRandom;
-                    let mut rng = rand::thread_rng();
-                    mega_healthy.shuffle(&mut rng);
-                } else {
-                    sort_by_composite_score(&mut mega_healthy);
-                    // Light top-6 jitter among highest-scoring nodes to spread chunk load without pulling in slow proxies
-                    let top_window = mega_healthy.len().min(6);
-                    if top_window > 1 {
-                        use rand::seq::SliceRandom;
-                        let mut rng = rand::thread_rng();
-                        mega_healthy[..top_window].shuffle(&mut rng);
-                    }
-                }
-
-                mega_healthy.truncate(max_candidates);
-                mega_healthy
+                select_ordered_tier(mega_healthy, max_candidates, order, prioritize_custom)
             }
         };
 
@@ -444,7 +611,11 @@ impl ProxyPool {
     /// 1. Exact endpoint (addr)
     /// 2. Host IP: if an IP fails 3 times across any of its ports, puts the entire IP on cooldown
     /// 3. /24 subnet: if 5 distinct failures occur from the same /24 subnet, puts the prefix on a 15-minute cooldown
+    ///
+    /// Custom (`is_custom`) proxies are protected from permanent eviction and subnet-wide bans:
+    /// they are put on endpoint cooldown so traffic fails over to public proxies instead of being deleted.
     pub fn record_failure_at_all_levels(&self, addr: SocketAddr, cooldown: Duration) {
+        let mut is_custom_proxy = false;
         // 1. Exact endpoint cooldown
         {
             let items = self.items.read();
@@ -452,11 +623,18 @@ impl ProxyPool {
                 item.mark_mega_509_cooldown(cooldown);
                 let (_quarantined, total) = item.record_failure(cooldown);
                 let proto = item.proto;
-                if total >= 3 {
+                is_custom_proxy = item.is_custom;
+                if total >= 3 && !item.is_custom {
                     drop(items);
                     self.remove_item(addr, proto);
                 }
             }
+        }
+
+        if is_custom_proxy {
+            self.working_count.store(self.healthy_count(), Ordering::Relaxed);
+            self.request_scrape_if_low(10);
+            return;
         }
 
         // 2. Host IP failure tracking
@@ -592,11 +770,11 @@ impl ProxyPool {
         self.remove_item(addr, proto)
     }
 
-    /// Permanently prunes any proxies with cumulative lifetime failures >= 3.
+    /// Permanently prunes any non-custom proxies with cumulative lifetime failures >= 3.
     pub fn prune_dead(&self) -> usize {
         let mut items = self.items.write();
         let before = items.len();
-        items.retain(|i| i.total_failures.load(Ordering::Relaxed) < 3);
+        items.retain(|i| i.is_custom || i.total_failures.load(Ordering::Relaxed) < 3);
         let pruned = before - items.len();
 
         if pruned > 0 {
@@ -612,8 +790,9 @@ impl ProxyPool {
     }
 
     /// Handles a check failure during validation:
-    /// - If the proxy is quarantined (unhealthy), failed re-verification evicts it immediately.
-    /// - If the proxy is healthy, records failure. If total_failures >= 3, evicts it immediately.
+    /// - Custom proxies are cooled down rather than permanently evicted.
+    /// - If a public proxy is quarantined (unhealthy), failed re-verification evicts it immediately.
+    /// - If a public proxy is healthy, records failure. If total_failures >= 3, evicts it immediately.
     pub fn handle_check_failure(&self, addr: SocketAddr, proto: Option<ProxyProto>) {
         let mut evict_targets = Vec::new();
 
@@ -621,7 +800,9 @@ impl ProxyPool {
             let items = self.items.read();
             for item in items.iter() {
                 if item.addr == addr && proto.map_or(true, |p| p == item.proto) {
-                    if !item.is_healthy() {
+                    if item.is_custom {
+                        item.record_failure(self.default_cooldown);
+                    } else if !item.is_healthy() {
                         // Quarantined node failed re-verification: strike 3 / permanent eviction
                         evict_targets.push((item.addr, item.proto));
                     } else {
@@ -816,6 +997,7 @@ impl ProxyPool {
                 speed_kbps: ((p.throughput_bps as f64 / 1024.0) * 10.0).round() / 10.0,
                 score: 0.0,
                 country: p.geo.as_ref().and_then(|g| g.country_code.clone()),
+                is_custom: p.is_custom,
             })
             .collect()
     }
@@ -837,9 +1019,19 @@ impl ProxyPool {
             })
             .map(Arc::clone)
             .collect();
-        sort_by_composite_score(&mut healthy);
-        let take_count = limit.unwrap_or(healthy.len());
-        healthy
+        let ordered = if self.prioritize_custom.load(Ordering::Relaxed) {
+            let (mut custom, mut public): (Vec<Arc<ProxyItem>>, Vec<Arc<ProxyItem>>) =
+                healthy.into_iter().partition(|i| i.is_custom);
+            sort_by_composite_score(&mut custom);
+            sort_by_composite_score(&mut public);
+            custom.extend(public);
+            custom
+        } else {
+            sort_by_composite_score(&mut healthy);
+            healthy
+        };
+        let take_count = limit.unwrap_or(ordered.len());
+        ordered
             .iter()
             .take(take_count)
             .map(|item| item_to_api(item))
@@ -976,6 +1168,7 @@ mod tests {
             anonymity: AnonymityLevel::Elite,
             geo: None,
             throughput_bps: 0,
+            is_custom: false,
         };
         pool.add_or_update(checked);
 
@@ -1219,6 +1412,7 @@ mod tests {
             anonymity: AnonymityLevel::Elite,
             geo: None,
             throughput_bps: 0,
+            is_custom: false,
         });
         pool.add_or_update(CheckedProxy {
             addr: low_ping_flaky,
@@ -1228,6 +1422,7 @@ mod tests {
             anonymity: AnonymityLevel::Elite,
             geo: None,
             throughput_bps: 0,
+            is_custom: false,
         });
         pool.add_or_update(CheckedProxy {
             addr: slow_crawler,
@@ -1237,6 +1432,7 @@ mod tests {
             anonymity: AnonymityLevel::Elite,
             geo: None,
             throughput_bps: 0,
+            is_custom: false,
         });
 
         // fast_reliable delivers 5 fast 1 MB chunks in 0.5s (~2 MB/s)
@@ -1321,5 +1517,166 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(200), pool.scrape_notified())
             .await
             .expect("scrape_notified must wake again after 30s debounce expires");
+    }
+
+    #[test]
+    fn test_custom_proxies_strict_priority_over_lower_latency_public() {
+        let pool = ProxyPool::new();
+        let custom_addr: SocketAddr = "203.0.113.10:1080".parse().unwrap();
+        let public_fast_1: SocketAddr = "198.51.100.1:1080".parse().unwrap();
+        let public_fast_2: SocketAddr = "198.51.100.2:1080".parse().unwrap();
+
+        // Public proxies have much lower latency than the custom proxy
+        pool.add_or_update(CheckedProxy {
+            addr: public_fast_1,
+            proto: ProxyProto::Socks5,
+            latency: Duration::from_millis(5),
+            exit_ip: None,
+            anonymity: AnonymityLevel::Elite,
+            geo: None,
+            throughput_bps: 5_000_000,
+            is_custom: false,
+        });
+        pool.add_or_update(CheckedProxy {
+            addr: public_fast_2,
+            proto: ProxyProto::Socks5,
+            latency: Duration::from_millis(10),
+            exit_ip: None,
+            anonymity: AnonymityLevel::Elite,
+            geo: None,
+            throughput_bps: 4_000_000,
+            is_custom: false,
+        });
+        pool.add_or_update(CheckedProxy {
+            addr: custom_addr,
+            proto: ProxyProto::Socks5,
+            latency: Duration::from_millis(250),
+            exit_ip: None,
+            anonymity: AnonymityLevel::Elite,
+            geo: None,
+            throughput_bps: 1_000_000,
+            is_custom: true,
+        });
+
+        // Both sequential and random modes must return ONLY Tier 1 custom proxies while available
+        for order in ["sequential", "random"] {
+            let candidates = pool.get_mega_healthy_candidates_ordered(20, order);
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].addr, custom_addr);
+            assert!(candidates[0].is_custom);
+        }
+
+        let selected = pool.select(SelectionStrategy::LowestLatency).unwrap();
+        assert_eq!(selected.addr, custom_addr);
+    }
+
+    #[test]
+    fn test_public_proxies_take_over_when_custom_on_509_or_cooldown_without_eviction() {
+        let pool = ProxyPool::new();
+        let custom_addr: SocketAddr = "203.0.113.20:1080".parse().unwrap();
+        let public_addr: SocketAddr = "198.51.100.20:1080".parse().unwrap();
+
+        pool.add_custom(custom_addr, ProxyProto::Socks5, None);
+        pool.add(public_addr, ProxyProto::Socks5, None);
+
+        // Initially custom is chosen
+        let cands = pool.get_mega_healthy_candidates_ordered(20, "sequential");
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].addr, custom_addr);
+
+        // Hit 509 / errors 4 times on custom proxy -> must cool down, NOT permanently delete
+        for _ in 0..4 {
+            pool.record_failure_at_all_levels(custom_addr, Duration::from_secs(300));
+        }
+        assert_eq!(pool.prune_dead(), 0);
+        assert_eq!(pool.stats().total_proxies, 2);
+
+        // Traffic automatically falls back to public proxy
+        let fallback_cands = pool.get_mega_healthy_candidates_ordered(20, "sequential");
+        assert_eq!(fallback_cands.len(), 1);
+        assert_eq!(fallback_cands[0].addr, public_addr);
+        assert!(!fallback_cands[0].is_custom);
+    }
+
+    #[test]
+    fn test_background_add_or_update_preserves_is_custom() {
+        let pool = ProxyPool::new();
+        let custom_addr: SocketAddr = "203.0.113.30:1080".parse().unwrap();
+
+        assert!(pool.add_custom(custom_addr, ProxyProto::Socks5, None));
+
+        // Simulate background public scraper checking the same IP:port with is_custom = false
+        pool.add_or_update(CheckedProxy {
+            addr: custom_addr,
+            proto: ProxyProto::Socks5,
+            latency: Duration::from_millis(45),
+            exit_ip: Some(custom_addr.ip()),
+            anonymity: AnonymityLevel::Elite,
+            geo: None,
+            throughput_bps: 2_000_000,
+            is_custom: false,
+        });
+
+        let api_list = pool.api_proxies(None, None);
+        assert_eq!(api_list.len(), 1);
+        assert!(api_list[0].is_custom);
+
+        let fastest = pool.fastest_proxies(10);
+        assert_eq!(fastest.len(), 1);
+        assert!(fastest[0].is_custom);
+    }
+
+    #[test]
+    fn test_slow_custom_proxy_benched_to_public_and_prioritize_false_mixes_tiers() {
+        let pool = ProxyPool::new();
+        let slow_custom: SocketAddr = "203.0.113.40:1080".parse().unwrap();
+        let fast_public: SocketAddr = "198.51.100.40:1080".parse().unwrap();
+
+        pool.add_or_update(CheckedProxy {
+            addr: slow_custom,
+            proto: ProxyProto::Socks5,
+            latency: Duration::from_millis(200),
+            exit_ip: None,
+            anonymity: AnonymityLevel::Elite,
+            geo: None,
+            throughput_bps: 0,
+            is_custom: true,
+        });
+        pool.add_or_update(CheckedProxy {
+            addr: fast_public,
+            proto: ProxyProto::Socks5,
+            latency: Duration::from_millis(15),
+            exit_ip: None,
+            anonymity: AnonymityLevel::Elite,
+            geo: None,
+            throughput_bps: 5_000_000,
+            is_custom: false,
+        });
+
+        // Slow custom proxy crawls at 16 KB/s (< 50 KB/s) -> gets benched on cooldown, not deleted
+        let benched = pool.record_chunk_success(
+            slow_custom,
+            ProxyProto::Socks5,
+            Duration::from_millis(200),
+            64 * 1024,
+            Duration::from_secs(4),
+            Duration::from_secs(120),
+        );
+        assert!(benched);
+        assert_eq!(pool.stats().total_proxies, 2);
+
+        // Benched custom proxy is skipped in favor of healthy public proxy
+        let cands = pool.get_mega_healthy_candidates_ordered(20, "sequential");
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].addr, fast_public);
+
+        // Re-enable slow_custom (now healthy, but higher latency/lower speed than fast_public)
+        pool.add_custom(slow_custom, ProxyProto::Socks5, None);
+        // With prioritize_custom = false, both tiers are ranked together by latency/composite score
+        pool.set_prioritize_custom(false);
+        let mixed = pool.get_mega_healthy_candidates_ordered(20, "sequential");
+        assert_eq!(mixed.len(), 2);
+        assert_eq!(mixed[0].addr, fast_public);
+        assert_eq!(mixed[1].addr, slow_custom);
     }
 }
